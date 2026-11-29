@@ -148,6 +148,70 @@ const cafeAddressQuery = encodeURIComponent(cafeAddress)
 const cafeDirectionsUrl = `https://www.google.com/maps/dir/?api=1&destination=${cafeAddressQuery}`
 const cafeMapEmbedUrl = `https://www.google.com/maps?q=${cafeAddressQuery}&output=embed`
 
+const predictSupportAnswer = (message, authUser, customerOrders = []) => {
+  const text = message.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!text) return 'Please type a question and I’ll help you.'
+
+  if (/(\btrack\b|\bstatus\b|\barriv|\barrival\b|\bwhere is\b|\bmy order\b|\borders?\s+(coming|ready|late)|\bcoming\b|\betalagang\b|\beta\b)/.test(text)) {
+    if (!authUser) return 'Sign in first, open My orders, and select the order you want to track. Its current status and scheduled pickup or delivery time will be shown there.'
+    const activeOrder = [...customerOrders]
+      .filter((order) => !['completed', 'cancelled'].includes(order.status))
+      .sort((a, b) => new Date(b.createdAt || b.scheduledAt) - new Date(a.createdAt || a.scheduledAt))[0]
+    if (!activeOrder) return 'You do not have an active order right now. Open My orders to review your previous orders and their status.'
+    const scheduled = new Intl.DateTimeFormat('en-PH', {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+      timeZone: manilaTimeZone
+    }).format(new Date(activeOrder.scheduledAt))
+    return `Your latest order (${activeOrder.orderNumber}) is ${activeOrder.status.replaceAll('_', ' ')}. ${activeOrder.fulfillment === 'pickup' ? 'Pickup' : 'Delivery'} is scheduled for ${scheduled}. Open My orders for the full details.`
+  }
+  if (/(password|passcode|credential|login)/.test(text)) {
+    if (!authUser) return 'To change your password, sign in first, then open Profile in your customer dashboard and use the Change password section.'
+    return 'Open Profile from the customer dashboard, enter your current password and a new password of at least 8 characters, then select Update password.'
+  }
+  if (/(\bhours?\b|\bopen\b|\bclose\b|\bopening\b|\bclosing\b|\bwhen\b.*\b(open|close)\b|\bwhat time\b.*\b(open|close)\b)/.test(text)) {
+    return 'Grounded Brew Café is open every day from 9:00 AM to 9:00 PM (Asia/Manila). Pickup and delivery scheduling starts at 9:00 AM and ends at 8:30 PM.'
+  }
+  if (/(address|location|where|direction|map)/.test(text)) {
+    return `We are located at ${cafeAddress}.`
+  }
+  if (/(pickup|collect|takeout)/.test(text)) {
+    return 'Use Order Online, add items to your cart, choose Pickup at checkout, and select a 30-minute time slot. Pickup is available from 9:00 AM to 8:30 PM.'
+  }
+  if (/(deliver|delivery|shipping|road|address)/.test(text)) {
+    return 'Delivery is shown during checkout when available. Enter your complete address and calculate the delivery quote before placing the order.'
+  }
+  if (/(payment|pay|gcash|cash|card)/.test(text)) {
+    return 'Available payment methods are shown at checkout. Choose the method offered for your order and follow the instructions displayed before confirming.'
+  }
+  if (/(\bcancel\b|\bcancellation\b|\brefund\b)/.test(text)) {
+    return 'Open My orders and review the order status before requesting a cancellation or refund. If staff has already confirmed or prepared it, contact the café directly for the next step.'
+  }
+  if (/(\breceipt\b|\binvoice\b|\breorder\b)/.test(text)) {
+    if (!authUser) return 'Sign in and open My orders to view the order number, items, total, payment status, and schedule.'
+    return 'Open My orders to view your order number, item details, total, payment status, and scheduled pickup or delivery time.'
+  }
+  if (/(place|place order|checkout|cart|how.*order|order.*how)/.test(text)) {
+    return 'Sign in, open Order Online, add items to your cart, then choose Checkout. Select pickup or delivery, a schedule, your phone number, and an available payment method.'
+  }
+  if (/(menu|food|drink|coffee|latte|price|recommend|best|sweet|frappe|milkshake)/.test(text)) {
+    const words = text.split(' ').filter((word) => word.length > 2)
+    const allItems = Object.values(menuData).flat()
+    const matches = allItems.filter((item) => {
+      const searchable = `${item.name} ${item.description}`.toLowerCase()
+      return words.some((word) => searchable.includes(word))
+    }).slice(0, 4)
+    if (matches.length) {
+      return `Here are a few matches: ${matches.map((item) => `${item.name} (${item.priceDisplay})`).join('; ')}. Open Menu or Order Online to see more details.`
+    }
+    return 'Our menu includes coffee, signature lattes, milkshakes, breads, and starters. Open Menu or Order Online to browse every item and price.'
+  }
+  if (/(hello|hi|hey|thanks|thank you)/.test(text)) {
+    return 'Hello! I can help with café hours, menu items and prices, ordering, pickup, delivery, payment, or your account password.'
+  }
+  return 'I am not sure about that request yet. Tell me whether you need help with an order status, café hours, the menu, pickup or delivery, payment, a receipt, or changing a password.'
+}
+
 const ContactIcon = ({ type }) => {
   const iconPaths = {
     location: <><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" /><circle cx="12" cy="10" r="2.5" /></>,
@@ -218,6 +282,17 @@ const HeroSection = ({ customerDashboard = false }) => {
   const [authBusy, setAuthBusy] = useState(false)
   const [pendingItem, setPendingItem] = useState(null)
   const [authUnavailable, setAuthUnavailable] = useState(false)
+  const [currentPassword, setCurrentPassword] = useState('')
+  const [newPassword, setNewPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [passwordBusy, setPasswordBusy] = useState(false)
+  const [passwordError, setPasswordError] = useState('')
+  const [passwordSuccess, setPasswordSuccess] = useState('')
+  const [supportOpen, setSupportOpen] = useState(false)
+  const [supportInput, setSupportInput] = useState('')
+  const [supportMessages, setSupportMessages] = useState([
+    { role: 'assistant', text: 'How can I help you today?' }
+  ])
 
   useEffect(() => {
     if (customerDashboard) setActivePage('Dashboard')
@@ -551,6 +626,45 @@ const HeroSection = ({ customerDashboard = false }) => {
     }
   }
 
+  const handlePasswordUpdate = async (event) => {
+    event.preventDefault()
+    setPasswordError('')
+    setPasswordSuccess('')
+    if (newPassword !== confirmPassword) {
+      setPasswordError('The new passwords do not match.')
+      return
+    }
+    setPasswordBusy(true)
+    try {
+      const response = await apiFetch('/api/auth/password', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ currentPassword, newPassword })
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error || 'Could not change your password.')
+      setCurrentPassword('')
+      setNewPassword('')
+      setConfirmPassword('')
+      setPasswordSuccess('Your password has been changed.')
+    } catch (error) {
+      setPasswordError(error.message || 'Could not change your password.')
+    } finally {
+      setPasswordBusy(false)
+    }
+  }
+
+  const sendSupportMessage = (message) => {
+    const text = message.trim()
+    if (!text) return
+    setSupportMessages((current) => [
+      ...current,
+      { role: 'user', text },
+      { role: 'assistant', text: predictSupportAnswer(text, authUser, customerOrders) }
+    ])
+    setSupportInput('')
+  }
+
   const handleProfileImage = async (file) => {
     if (!file) return
     if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
@@ -868,6 +982,51 @@ const HeroSection = ({ customerDashboard = false }) => {
                 <small>JPEG, PNG, or WebP. Images are cropped to a square and resized before upload.</small>
               </div>
             </div>
+            <form className={styles.passwordCard} onSubmit={handlePasswordUpdate}>
+              <h2>Change password</h2>
+              <label className={styles.checkoutLabel}>
+                Current password
+                <input
+                  className={styles.checkoutInput}
+                  type="password"
+                  value={currentPassword}
+                  onChange={(event) => setCurrentPassword(event.target.value)}
+                  autoComplete="current-password"
+                  required
+                />
+              </label>
+              <label className={styles.checkoutLabel}>
+                New password
+                <input
+                  className={styles.checkoutInput}
+                  type="password"
+                  value={newPassword}
+                  onChange={(event) => setNewPassword(event.target.value)}
+                  autoComplete="new-password"
+                  minLength={8}
+                  maxLength={128}
+                  required
+                />
+              </label>
+              <label className={styles.checkoutLabel}>
+                Confirm new password
+                <input
+                  className={styles.checkoutInput}
+                  type="password"
+                  value={confirmPassword}
+                  onChange={(event) => setConfirmPassword(event.target.value)}
+                  autoComplete="new-password"
+                  minLength={8}
+                  maxLength={128}
+                  required
+                />
+              </label>
+              {passwordError && <p className={styles.customerProfileError} role="alert">{passwordError}</p>}
+              {passwordSuccess && <p className={styles.passwordSuccess} role="status">{passwordSuccess}</p>}
+              <button className={styles.cartCheckout} type="submit" disabled={passwordBusy}>
+                {passwordBusy ? 'Updating…' : 'Update password'}
+              </button>
+            </form>
           </section>
         </main>
       )}
@@ -1575,6 +1734,66 @@ const HeroSection = ({ customerDashboard = false }) => {
           </section>
         </div>
       )}
+      <aside className={styles.supportWidget} aria-label="Customer support">
+        {supportOpen && (
+          <section className={styles.supportPanel} role="dialog" aria-label="Chat with Grounded Brew Café">
+            <header className={styles.supportHeader}>
+              <div>
+                <span>GROUNDED BREW CAFÉ</span>
+                <h2>Chat with my Agent</h2>
+              </div>
+              <button type="button" onClick={() => setSupportOpen(false)} aria-label="Close support">×</button>
+            </header>
+            <div className={styles.supportMessages} aria-live="polite">
+              {supportMessages.map((message, index) => (
+                <p key={`${message.role}-${index}`} className={message.role === 'user' ? styles.supportUser : styles.supportAssistant}>
+                  {message.text}
+                </p>
+              ))}
+            </div>
+            <div className={styles.supportSuggestions}>
+              {['What time do you open?', 'Show me the menu', 'Track my order', 'How do I place an order?', 'How do I change my password?'].map((question) => (
+                <button type="button" key={question} onClick={() => sendSupportMessage(question)}>
+                  {question}
+                </button>
+              ))}
+            </div>
+            <form
+              className={styles.supportForm}
+              onSubmit={(event) => {
+                event.preventDefault()
+                sendSupportMessage(supportInput)
+              }}
+            >
+              <input
+                value={supportInput}
+                onChange={(event) => setSupportInput(event.target.value)}
+                placeholder="Type your question…"
+                aria-label="Message the support agent"
+              />
+              <button
+                type="button"
+                onClick={() => sendSupportMessage(supportInput)}
+              >
+                Send
+              </button>
+            </form>
+          </section>
+        )}
+        <button
+          type="button"
+          className={`${styles.supportLauncher} ${supportOpen ? styles.supportLauncherOpen : ''}`}
+          onClick={() => setSupportOpen((open) => !open)}
+          aria-label={supportOpen ? 'Close customer support' : 'Need help? Open customer support'}
+          title={supportOpen ? 'Close support chat' : 'Need help?'}
+        >
+          {supportOpen ? (
+            <span className={styles.supportLauncherClose} aria-hidden="true">×</span>
+          ) : (
+            <span className={styles.supportLauncherText}>Need Help?</span>
+          )}
+        </button>
+      </aside>
     </div>
   )
 }

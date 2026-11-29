@@ -148,6 +148,7 @@ const statements = {
 }
 statements.findOtherUserByEmail = database.prepare('SELECT id FROM users WHERE email = ? AND id != ?')
 statements.updateProfile = database.prepare('UPDATE users SET display_name = ?, email = ?, profile_image = ? WHERE id = ?')
+statements.updatePassword = database.prepare('UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?')
 
 const hashToken = (token) => createHash('sha256').update(token).digest('hex')
 
@@ -264,6 +265,33 @@ function allowBusinessAction(key, maxAttempts, interval, response, message) {
 async function handleAuth(request, response, pathname) {
   if (pathname === '/api/auth/me' && request.method === 'GET') {
     return sendJson(response, 200, { user: getSignedInUser(request) })
+  }
+
+  if (pathname === '/api/auth/password' && request.method === 'PUT') {
+    if (!isSameOrigin(request)) return sendJson(response, 403, { error: 'Cross-origin password updates are not allowed.' })
+    const user = requireUser(request, response)
+    if (!user) return
+    if (!request.headers['content-type']?.toLowerCase().startsWith('application/json')) {
+      return sendJson(response, 415, { error: 'Password updates must be submitted as JSON.' })
+    }
+    const body = await readJsonBody(request)
+    const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : ''
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : ''
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      return sendJson(response, 400, { error: 'Your new password must be between 8 and 128 characters.' })
+    }
+    const userRow = database.prepare('SELECT password_hash, password_salt FROM users WHERE id = ?').get(user.id)
+    if (!userRow) return sendJson(response, 404, { error: 'Account not found.' })
+    const salt = Buffer.from(userRow.password_salt, 'base64url')
+    const expectedHash = Buffer.from(userRow.password_hash, 'base64url')
+    const actualHash = await scrypt(currentPassword, salt, expectedHash.length)
+    if (!timingSafeEqual(actualHash, expectedHash)) {
+      return sendJson(response, 401, { error: 'Your current password is incorrect.' })
+    }
+    const newSalt = randomBytes(16)
+    const newHash = await scrypt(newPassword, newSalt, 64)
+    statements.updatePassword.run(newHash.toString('base64url'), newSalt.toString('base64url'), user.id)
+    return sendJson(response, 200, { ok: true })
   }
 
   if (pathname === '/api/auth/profile' && request.method === 'PUT') {

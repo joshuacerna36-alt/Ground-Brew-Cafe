@@ -335,6 +335,21 @@ async function handleAuth(pathname, method, body) {
     return { status: 200, body: { user: row ? publicUser(row) : null } }
   }
 
+  if (pathname === '/api/auth/password' && method === 'PUT') {
+    const row = requireUser()
+    const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : ''
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : ''
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      throw fail(400, 'Your new password must be between 8 and 128 characters.')
+    }
+    if (!(await passwordMatches(row, currentPassword))) {
+      return { status: 401, body: { error: 'Your current password is incorrect.' } }
+    }
+    Object.assign(row, await createPasswordRecord(newPassword))
+    saveUsers(loadUsers().map((user) => user.id === row.id ? row : user))
+    return { status: 200, body: { ok: true } }
+  }
+
   if (pathname === '/api/auth/profile' && method === 'PUT') {
     const row = requireUser()
     const name = body.name === undefined ? row.display_name : typeof body.name === 'string' ? body.name.trim() : ''
