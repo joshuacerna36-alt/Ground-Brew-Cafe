@@ -69,13 +69,25 @@ function MiniSparkline({ values }) {
   return <svg className={styles.sparkline} viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true"><polyline points={points} /></svg>
 }
 
-function AnalyticsDashboard({ orders, users, onRefresh, loading, searchTerm }) {
+function AnalyticsDashboard({ orders, users, onRefresh, loading, searchTerm, overview = false, annualGoal, onSaveAnnualGoal }) {
   const [range, setRange] = useState('Week')
   const [sortKey, setSortKey] = useState('createdAt')
   const [sortDirection, setSortDirection] = useState('desc')
   const [page, setPage] = useState(0)
+  const [goalInput, setGoalInput] = useState(String(annualGoal))
+  const [goalError, setGoalError] = useState('')
+  useEffect(() => setGoalInput(String(annualGoal)), [annualGoal])
   const validOrders = useMemo(() => orders.filter((order) => order.status !== 'cancelled'), [orders])
   const now = Date.now()
+  const manilaYear = Number(new Intl.DateTimeFormat('en-PH', { year: 'numeric', timeZone: 'Asia/Manila' }).format(new Date(now)))
+  const yearStart = Date.parse(`${manilaYear}-01-01T00:00:00+08:00`)
+  const customerAccounts = users.filter((account) => account.role === 'customer').length
+  const allTimePaid = orders.filter((order) => order.paymentStatus === 'paid')
+    .reduce((total, order) => total + order.totalCents, 0)
+  const yearPaid = orders.filter((order) => order.paymentStatus === 'paid' && order.createdAt >= yearStart)
+    .reduce((total, order) => total + order.totalCents, 0)
+  const goalPercent = annualGoal > 0 ? Math.min(100, Math.round((yearPaid / (annualGoal * 100)) * 100)) : 0
+  const goalMilestones = [25, 50, 75, 100]
   const rangeDays = { Day: 1, Week: 7, Month: 30, Year: 365 }[range]
   const currentStart = now - rangeDays * 86400000
   const previousStart = currentStart - rangeDays * 86400000
@@ -152,6 +164,57 @@ function AnalyticsDashboard({ orders, users, onRefresh, loading, searchTerm }) {
 
   return (
     <div className={styles.analytics}>
+      {overview && (
+        <section className={styles.overviewSummary} aria-label="Overall business statistics">
+          <div className={styles.overviewSummaryHeading}>
+            <div><p>All-time business totals</p><h2>Overall performance</h2></div>
+            <span>Paid revenue · excludes cancelled orders</span>
+          </div>
+          <div className={styles.overviewStats}>
+            <article className={styles.overviewStat}><span>Customer accounts</span><strong>{number(customerAccounts)}</strong></article>
+            <article className={styles.overviewStat}><span>Confirmed revenue</span><strong>{currency(allTimePaid)}</strong></article>
+            <article className={styles.overviewStat}><span>Total orders</span><strong>{number(orders.length)}</strong></article>
+            <article className={styles.overviewStat}><span>Completed orders</span><strong>{number(orders.filter((order) => order.status === 'completed').length)}</strong></article>
+          </div>
+          <div className={styles.goalCard}>
+            <div className={styles.goalHeading}>
+              <div><p>Yearly revenue goal</p><h3>{currency(yearPaid)} <span>of {currency(annualGoal * 100)}</span></h3></div>
+              <form
+                className={styles.goalForm}
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  const amount = Number(goalInput)
+                  if (!Number.isFinite(amount) || amount <= 0 || amount > 1000000000) {
+                    setGoalError('Enter an annual goal between ₱1 and ₱1,000,000,000.')
+                    return
+                  }
+                  setGoalError('')
+                  onSaveAnnualGoal(amount)
+                }}
+              >
+                <label htmlFor="annual-revenue-goal">Goal (PHP)</label>
+                <input id="annual-revenue-goal" type="number" min="1" max="1000000000" step="1" value={goalInput} onChange={(event) => setGoalInput(event.target.value)} />
+                <button type="submit">Save goal</button>
+              </form>
+            </div>
+            <div className={styles.goalTrack} role="progressbar" aria-label="Yearly revenue goal progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow={goalPercent}>
+              <span style={{ width: `${goalPercent}%` }} />
+            </div>
+            <div className={styles.goalFooter}>
+              <strong>{goalPercent}% achieved</strong>
+              <div className={styles.goalMilestones} aria-label="Revenue achievements">
+                {goalMilestones.map((milestone) => (
+                  <span key={milestone} className={goalPercent >= milestone ? styles.goalMilestoneReached : ''}>
+                    {goalPercent >= milestone ? '✓ ' : ''}{milestone}% {milestone === 100 ? 'Goal' : 'Milestone'}
+                  </span>
+                ))}
+              </div>
+            </div>
+            {goalError && <p className={styles.goalError} role="alert">{goalError}</p>}
+            <small className={styles.goalNote}>Progress uses paid orders this calendar year. Goal is saved in this browser.</small>
+          </div>
+        </section>
+      )}
       <div className={styles.analyticsHeading}>
         <div>
           <p>Business snapshot</p>
@@ -405,6 +468,14 @@ function AdminDashboard({ user }) {
   })
   const [orders, setOrders] = useState([])
   const [users, setUsers] = useState([])
+  const [annualGoal, setAnnualGoal] = useState(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('grounded_admin_annual_revenue_goal'))
+      return Number.isFinite(saved) && saved > 0 ? saved : 100000
+    } catch {
+      return 100000
+    }
+  })
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [search, setSearch] = useState('')
@@ -471,6 +542,14 @@ function AdminDashboard({ user }) {
   }
 
   const updateProfile = (updatedUser) => notifyAuthChange(updatedUser)
+  const saveAnnualGoal = (amount) => {
+    try {
+      window.localStorage.setItem('grounded_admin_annual_revenue_goal', String(amount))
+      setAnnualGoal(amount)
+    } catch {
+      setError('The yearly revenue goal could not be saved in this browser.')
+    }
+  }
   const newOrders = orders.filter((order) => order.status === 'received')
   const showAnalytics = section === 'Overview' || section === 'Analytics'
   const moduleSection = section === 'Orders' || section === 'Payments'
@@ -560,7 +639,16 @@ function AdminDashboard({ user }) {
               <button type="button" className={styles.themeSelect} onClick={() => setTheme((value) => value === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? 'Dark mode' : 'Light mode'} <span>{theme === 'dark' ? '☾' : '☼'}</span></button>
             </section>
           ) : showAnalytics ? (
-            <AnalyticsDashboard orders={orders} users={users} onRefresh={loadAnalytics} loading={loading} searchTerm={search} />
+            <AnalyticsDashboard
+              orders={orders}
+              users={users}
+              onRefresh={loadAnalytics}
+              loading={loading}
+              searchTerm={search}
+              overview={section === 'Overview'}
+              annualGoal={annualGoal}
+              onSaveAnnualGoal={saveAnnualGoal}
+            />
           ) : section === 'My profile' ? (
             <AdminProfile user={user} onUpdate={updateProfile} />
           ) : moduleSection ? (

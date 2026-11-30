@@ -47,6 +47,7 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
   const [loading, setLoading] = useState(true)
   const [busyId, setBusyId] = useState('')
   const [error, setError] = useState('')
+  const [paymentFilter, setPaymentFilter] = useState('all')
   const [menuOverrides, setMenuOverrides] = useState(getMenuOverrides)
 
   const updateCatalogItem = (id, changes) => {
@@ -146,16 +147,23 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
   const showMenu = embedded && ['Menu catalog', 'Availability'].includes(section)
   const showOrders = !embedded || ['Orders', 'Payments'].includes(section)
   const showUsers = !embedded || ['Users', 'Accounts', 'Access roles'].includes(section)
+  const showRoleControls = !embedded || section === 'Access roles'
+  const showAccountControls = !embedded || section === 'Accounts'
   const visibleOrders = useMemo(() => {
     const query = searchTerm.trim().toLowerCase()
-    return orders.filter((order) => !query || [
-      order.orderNumber,
-      order.customerName,
-      order.customerEmail,
-      order.status,
-      order.fulfillment
-    ].some((value) => String(value || '').toLowerCase().includes(query)))
-  }, [orders, searchTerm])
+    return orders.filter((order) => {
+      const matchesPayment = section !== 'Payments' || paymentFilter === 'all' || order.paymentStatus === paymentFilter
+      const matchesSearch = !query || [
+        order.orderNumber,
+        order.customerName,
+        order.customerEmail,
+        order.status,
+        order.fulfillment,
+        order.paymentStatus
+      ].some((value) => String(value || '').toLowerCase().includes(query))
+      return matchesPayment && matchesSearch
+    })
+  }, [orders, searchTerm, section, paymentFilter])
   const visibleUsers = useMemo(() => {
     const query = searchTerm.trim().toLowerCase()
     return users.filter((account) => !query || [account.display_name, account.email, account.role].some((value) => String(value || '').toLowerCase().includes(query)))
@@ -175,6 +183,24 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
       </header>
 
       {error && <p className={styles.error} role="alert">{error}</p>}
+      {showOrders && (
+        <section className={styles.orderSummary} aria-label={section === 'Payments' ? 'Payment totals' : 'Order totals'}>
+          {section === 'Payments' ? (
+            <>
+              <article><span>Payments confirmed</span><strong>{currency(orders.filter((order) => order.paymentStatus === 'paid').reduce((sum, order) => sum + order.totalCents, 0))}</strong><small>{orders.filter((order) => order.paymentStatus === 'paid').length} paid orders</small></article>
+              <article><span>Pending payments</span><strong>{currency(orders.filter((order) => order.paymentStatus === 'unpaid' && order.status !== 'cancelled').reduce((sum, order) => sum + order.totalCents, 0))}</strong><small>{orders.filter((order) => order.paymentStatus === 'unpaid' && order.status !== 'cancelled').length} unpaid orders</small></article>
+              <article><span>Refunded</span><strong>{currency(orders.filter((order) => order.paymentStatus === 'refunded').reduce((sum, order) => sum + order.totalCents, 0))}</strong><small>{orders.filter((order) => order.paymentStatus === 'refunded').length} refunded orders</small></article>
+            </>
+          ) : (
+            <>
+              <article><span>Orders</span><strong>{orders.length}</strong><small>All statuses</small></article>
+              <article><span>New / pending</span><strong>{orders.filter((order) => order.status === 'received').length}</strong><small>Awaiting confirmation</small></article>
+              <article><span>Confirmed / in progress</span><strong>{orders.filter((order) => ['confirmed', 'preparing', 'ready', 'out_for_delivery'].includes(order.status)).length}</strong><small>Being fulfilled</small></article>
+              <article><span>Order value</span><strong>{currency(orders.filter((order) => order.status !== 'cancelled').reduce((sum, order) => sum + order.totalCents, 0))}</strong><small>Excludes cancelled orders</small></article>
+            </>
+          )}
+        </section>
+      )}
       {showMenu ? (
         <section className={styles.catalogAdmin} aria-label="Menu and inventory">
           <div className={styles.catalogAdminHeading}>
@@ -227,11 +253,27 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
         </section>
       ) : showOrders && loading ? (
         <p className={styles.empty}>Loading dashboard…</p>
-      ) : showOrders && visibleOrders.length === 0 ? (
-        <p className={styles.empty}>{searchTerm ? 'No orders match your search.' : 'No orders have been placed yet.'}</p>
       ) : showOrders ? (
-        <section className={styles.orderList} aria-label="Customer orders">
-          {visibleOrders.map((order) => (
+        <>
+          {section === 'Payments' && (
+            <nav className={styles.paymentFilters} aria-label="Filter payments">
+              {[
+                ['all', 'All payments'],
+                ['unpaid', 'Pending'],
+                ['paid', 'Confirmed / paid'],
+                ['refunded', 'Refunded']
+              ].map(([value, label]) => (
+                <button key={value} type="button" className={paymentFilter === value ? styles.paymentFilterActive : ''} onClick={() => setPaymentFilter(value)}>
+                  {label}
+                </button>
+              ))}
+            </nav>
+          )}
+          {visibleOrders.length === 0 ? (
+            <p className={styles.empty}>{searchTerm ? 'No orders match your search.' : section === 'Payments' && paymentFilter !== 'all' ? `No ${paymentFilter} payments.` : 'No orders have been placed yet.'}</p>
+          ) : (
+            <section className={styles.orderList} aria-label={section === 'Payments' ? 'Order payments' : 'Customer orders'}>
+              {visibleOrders.map((order) => (
             <article className={styles.orderCard} key={order.id}>
               <div className={styles.orderTop}>
                 <div>
@@ -264,7 +306,7 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
                 <p className={styles.total}><span>Total</span><span>{currency(order.totalCents)}</span></p>
               </div>
               <p className={styles.payment}>
-                Payment: {order.paymentMethod === 'gcash' ? 'GCash online transfer' : 'Cash'} · {order.paymentStatus}
+                Payment: {order.paymentMethod === 'gcash' ? 'GCash online transfer' : 'Cash'} · {order.paymentStatus === 'paid' ? 'Confirmed / paid' : order.paymentStatus === 'unpaid' ? 'Pending' : 'Refunded'}
               </p>
               <div className={styles.actions}>
                 {getNextStatuses(order).map((status) => (
@@ -300,14 +342,23 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
                 )}
               </div>
             </article>
-          ))}
-        </section>
+              ))}
+            </section>
+          )}
+        </>
       ) : null}
 
       {user.role === 'admin' && showUsers && (
         <section className={styles.accounts}>
-          <h2>Customer and staff access</h2>
-          <p>Manage roles and account access. Deactivated accounts cannot sign in; deleted accounts lose contact details while order records are retained.</p>
+          <h2>{section === 'Access roles' ? 'Access roles' : section === 'Accounts' ? 'Customer accounts' : 'Customer and staff access'}</h2>
+          <p>
+            {section === 'Access roles'
+              ? 'Assign customer or staff access. Staff can manage orders; only administrators can manage account access and roles.'
+              : section === 'Accounts'
+                ? 'View account details, activate or deactivate sign-in, or delete an account. Passwords and password hashes are never shown; stored credentials are salted and hashed.'
+                : 'Manage customer and staff roles and account access. Passwords and password hashes are never shown.'}
+            {' '}Deleted accounts lose contact details while order records are retained.
+          </p>
           {visibleUsers.length === 0 ? (
             <p className={styles.empty}>{searchTerm ? 'No accounts match your search.' : 'No customer accounts yet.'}</p>
           ) : (
@@ -319,37 +370,43 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
                     <span className={styles.adminBadge}>Admin</span>
                   ) : (
                     <div className={styles.accountActions}>
-                      <label className={styles.roleLabel}>
-                        Access
-                        <select
-                          value={account.role}
-                          onChange={(event) => updateAccount(account, { role: event.target.value })}
-                          disabled={busyId === account.id}
-                          aria-label={`Access for ${account.email}`}
-                        >
-                          <option value="customer">Customer</option>
-                          <option value="staff">Staff</option>
-                        </select>
-                      </label>
-                      <span className={account.account_status === 'active' ? styles.accountStatusActive : styles.accountStatusInactive}>
-                        {account.account_status === 'active' ? 'Active' : 'Deactivated'}
-                      </span>
-                      <button
-                        type="button"
-                        className={styles.accountButton}
-                        onClick={() => updateAccount(account, { active: account.account_status !== 'active' })}
-                        disabled={busyId === account.id}
-                      >
-                        {account.account_status === 'active' ? 'Deactivate' : 'Reactivate'}
-                      </button>
-                      <button
-                        type="button"
-                        className={styles.deleteAccountButton}
-                        onClick={() => deleteAccount(account)}
-                        disabled={busyId === account.id}
-                      >
-                        Delete
-                      </button>
+                      {showRoleControls && (
+                        <label className={styles.roleLabel}>
+                          Access
+                          <select
+                            value={account.role}
+                            onChange={(event) => updateAccount(account, { role: event.target.value })}
+                            disabled={busyId === account.id}
+                            aria-label={`Access for ${account.email}`}
+                          >
+                            <option value="customer">Customer</option>
+                            <option value="staff">Staff</option>
+                          </select>
+                        </label>
+                      )}
+                      {showAccountControls && (
+                        <>
+                          <span className={account.account_status === 'active' ? styles.accountStatusActive : styles.accountStatusInactive}>
+                            {account.account_status === 'active' ? 'Active' : 'Deactivated'}
+                          </span>
+                          <button
+                            type="button"
+                            className={styles.accountButton}
+                            onClick={() => updateAccount(account, { active: account.account_status !== 'active' })}
+                            disabled={busyId === account.id}
+                          >
+                            {account.account_status === 'active' ? 'Deactivate' : 'Reactivate'}
+                          </button>
+                          <button
+                            type="button"
+                            className={styles.deleteAccountButton}
+                            onClick={() => deleteAccount(account)}
+                            disabled={busyId === account.id}
+                          >
+                            Delete
+                          </button>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>

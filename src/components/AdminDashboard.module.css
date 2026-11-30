@@ -557,6 +557,193 @@
   gap: 18px;
 }
 
+.overviewSummary {
+  display: grid;
+  gap: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px;
+  background: var(--surface);
+  box-shadow: 0 8px 26px rgba(0, 0, 0, .08);
+}
+
+.overviewSummaryHeading,
+.goalHeading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.overviewSummaryHeading p,
+.goalHeading > div > p {
+  margin: 0 0 4px;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+
+.overviewSummaryHeading h2 {
+  margin: 0;
+  color: var(--text);
+  font-size: 17px;
+}
+
+.overviewSummaryHeading > span {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.overviewStats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.overviewStat {
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 13px;
+  background: var(--surface-raised);
+}
+
+.overviewStat > span {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.overviewStat > strong {
+  overflow: hidden;
+  color: var(--text);
+  font-size: clamp(17px, 2vw, 23px);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.goalCard {
+  display: grid;
+  gap: 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 15px;
+  background: var(--surface-raised);
+}
+
+.goalHeading h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: clamp(18px, 2.2vw, 24px);
+}
+
+.goalHeading h3 span {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.goalForm {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.goalForm label {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.goalForm input {
+  width: 120px;
+  min-height: 34px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+}
+
+.goalForm button {
+  min-height: 34px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 10px;
+  background: var(--surface-muted);
+  color: var(--text);
+  font: inherit;
+  font-size: 10px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.goalForm button:hover {
+  border-color: var(--accent);
+}
+
+.goalTrack {
+  height: 10px;
+  overflow: hidden;
+  border-radius: 10px;
+  background: var(--surface-muted);
+}
+
+.goalTrack span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #6366f1, #34d399);
+  transition: width .3s ease;
+}
+
+.goalFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.goalFooter > strong {
+  color: var(--green);
+  font-size: 11px;
+}
+
+.goalMilestones {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.goalMilestones span {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 5px 8px;
+  color: var(--muted);
+  font-size: 9px;
+}
+
+.goalMilestones .goalMilestoneReached {
+  border-color: color-mix(in srgb, var(--green) 44%, var(--border));
+  background: color-mix(in srgb, var(--green) 12%, var(--surface));
+  color: var(--green);
+}
+
+.goalError {
+  margin: 0;
+  color: var(--red);
+  font-size: 10px;
+}
+
+.goalNote {
+  color: var(--muted);
+  font-size: 9px;
+}
+
 .analyticsHeading {
   display: flex;
   align-items: center;
@@ -1425,6 +1612,10 @@
     grid-template-columns: 1fr;
   }
 
+  .overviewStats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .venueBody {
     justify-content: flex-start;
     gap: 38px;
@@ -1498,6 +1689,30 @@
 
   .analytics {
     gap: 12px;
+  }
+
+  .overviewSummaryHeading,
+  .goalHeading {
+    flex-direction: column;
+  }
+
+  .overviewSummaryHeading > span {
+    line-height: 1.4;
+  }
+
+  .goalFooter {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .goalForm {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .goalForm input {
+    flex: 1;
+    min-width: 90px;
   }
 
   .analyticsHeading {
