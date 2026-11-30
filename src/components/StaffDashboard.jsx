@@ -49,6 +49,8 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
   const [error, setError] = useState('')
   const [paymentFilter, setPaymentFilter] = useState('all')
   const [menuOverrides, setMenuOverrides] = useState(getMenuOverrides)
+  const [passwordDrafts, setPasswordDrafts] = useState({})
+  const [passwordMessages, setPasswordMessages] = useState({})
 
   const updateCatalogItem = (id, changes) => {
     saveMenuOverride(id, changes)
@@ -139,6 +141,47 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
     } catch (deleteError) {
       setError(deleteError.message || 'Could not delete this account.')
       await loadDashboard()
+    } finally {
+      setBusyId('')
+    }
+  }
+
+  const updatePasswordDraft = (accountId, field, value) => {
+    setPasswordDrafts((current) => ({
+      ...current,
+      [accountId]: { ...current[accountId], [field]: value }
+    }))
+    setPasswordMessages((current) => ({ ...current, [accountId]: '' }))
+  }
+
+  const resetAccountPassword = async (event, account) => {
+    event.preventDefault()
+    const draft = passwordDrafts[account.id] || {}
+    if (draft.password !== draft.confirmation) {
+      setPasswordMessages((current) => ({ ...current, [account.id]: 'The passwords do not match.' }))
+      return
+    }
+    if ((draft.password || '').length < 8 || draft.password.length > 128) {
+      setPasswordMessages((current) => ({ ...current, [account.id]: 'Use a password between 8 and 128 characters.' }))
+      return
+    }
+
+    setBusyId(account.id)
+    setError('')
+    setPasswordMessages((current) => ({ ...current, [account.id]: '' }))
+    try {
+      const response = await apiFetch(`/api/staff/users/${encodeURIComponent(account.id)}/password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ newPassword: draft.password })
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error || 'Could not reset this account password.')
+      setUsers((current) => current.map((item) => item.id === account.id ? { ...item, password_protected: true } : item))
+      setPasswordDrafts((current) => ({ ...current, [account.id]: { password: '', confirmation: '' } }))
+      setPasswordMessages((current) => ({ ...current, [account.id]: result.message || 'Password updated.' }))
+    } catch (resetError) {
+      setError(resetError.message || 'Could not reset this account password.')
     } finally {
       setBusyId('')
     }
@@ -350,12 +393,12 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
 
       {user.role === 'admin' && showUsers && (
         <section className={styles.accounts}>
-          <h2>{section === 'Access roles' ? 'Access roles' : section === 'Accounts' ? 'Customer accounts' : 'Customer and staff access'}</h2>
+          <h2>{section === 'Access roles' ? 'Access roles' : section === 'Accounts' ? 'Accounts' : 'Customer and staff access'}</h2>
           <p>
             {section === 'Access roles'
-              ? 'Assign customer or staff access. Staff can manage orders; only administrators can manage account access and roles.'
+              ? 'Assign Customer, Staff, or Admin access. Staff can manage orders; only administrators can manage accounts and access roles.'
               : section === 'Accounts'
-                ? 'View account details, activate or deactivate sign-in, or delete an account. Passwords and password hashes are never shown; stored credentials are salted and hashed.'
+                ? 'Manage sign-in and set a new password when needed. Existing passwords are never shown; new passwords are salted and hashed.'
                 : 'Manage customer and staff roles and account access. Passwords and password hashes are never shown.'}
             {' '}Deleted accounts lose contact details while order records are retained.
           </p>
@@ -365,38 +408,76 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
             <div className={styles.accountList}>
               {visibleUsers.map((account) => (
                 <div className={styles.accountRow} key={account.id}>
-                  <span><strong>{account.display_name}</strong><small>{account.email}</small></span>
-                  {account.role === 'admin' ? (
-                    <span className={styles.adminBadge}>Admin</span>
-                  ) : (
-                    <div className={styles.accountActions}>
-                      {showRoleControls && (
-                        <label className={styles.roleLabel}>
-                          Access
-                          <select
-                            value={account.role}
-                            onChange={(event) => updateAccount(account, { role: event.target.value })}
-                            disabled={busyId === account.id}
-                            aria-label={`Access for ${account.email}`}
-                          >
-                            <option value="customer">Customer</option>
-                            <option value="staff">Staff</option>
-                          </select>
-                        </label>
-                      )}
-                      {showAccountControls && (
-                        <>
-                          <span className={account.account_status === 'active' ? styles.accountStatusActive : styles.accountStatusInactive}>
-                            {account.account_status === 'active' ? 'Active' : 'Deactivated'}
-                          </span>
-                          <button
-                            type="button"
-                            className={styles.accountButton}
-                            onClick={() => updateAccount(account, { active: account.account_status !== 'active' })}
-                            disabled={busyId === account.id}
-                          >
-                            {account.account_status === 'active' ? 'Deactivate' : 'Reactivate'}
+                  <span className={styles.accountIdentity}>
+                    <strong>{account.display_name}</strong>
+                    <small>{account.email}</small>
+                    <small className={styles.accountRole}>{account.role === 'admin' ? 'Admin' : account.role === 'staff' ? 'Staff' : 'Customer'}</small>
+                    <small className={account.password_protected ? styles.passwordProtected : styles.passwordNeedsAttention}>
+                      {account.password_protected ? 'Password protected' : 'Password not set'}
+                    </small>
+                  </span>
+                  <div className={styles.accountActions}>
+                    {showRoleControls && (
+                      <label className={styles.roleLabel}>
+                        Access
+                        <select
+                          value={account.role}
+                          onChange={(event) => updateAccount(account, { role: event.target.value })}
+                          disabled={busyId === account.id || account.id === user.id}
+                          aria-label={`Access for ${account.email}`}
+                        >
+                          <option value="customer">Customer</option>
+                          <option value="staff">Staff</option>
+                          <option value="admin">Admin</option>
+                        </select>
+                      </label>
+                    )}
+                    {showAccountControls && account.id !== user.id && (
+                      <>
+                        <form className={styles.passwordReset} onSubmit={(event) => resetAccountPassword(event, account)}>
+                          <label>
+                            New password
+                            <input
+                              type="password"
+                              autoComplete="new-password"
+                              minLength="8"
+                              maxLength="128"
+                              required
+                              value={passwordDrafts[account.id]?.password || ''}
+                              onChange={(event) => updatePasswordDraft(account.id, 'password', event.target.value)}
+                              aria-label={`New password for ${account.email}`}
+                            />
+                          </label>
+                          <label>
+                            Confirm
+                            <input
+                              type="password"
+                              autoComplete="new-password"
+                              minLength="8"
+                              maxLength="128"
+                              required
+                              value={passwordDrafts[account.id]?.confirmation || ''}
+                              onChange={(event) => updatePasswordDraft(account.id, 'confirmation', event.target.value)}
+                              aria-label={`Confirm new password for ${account.email}`}
+                            />
+                          </label>
+                          <button type="submit" className={styles.accountButton} disabled={busyId === account.id}>
+                            Set password
                           </button>
+                        </form>
+                        {passwordMessages[account.id] && <small className={styles.passwordMessage} role="status">{passwordMessages[account.id]}</small>}
+                        <span className={account.account_status === 'active' ? styles.accountStatusActive : styles.accountStatusInactive}>
+                          {account.account_status === 'active' ? 'Active' : 'Deactivated'}
+                        </span>
+                        <button
+                          type="button"
+                          className={styles.accountButton}
+                          onClick={() => updateAccount(account, { active: account.account_status !== 'active' })}
+                          disabled={busyId === account.id}
+                        >
+                          {account.account_status === 'active' ? 'Deactivate' : 'Reactivate'}
+                        </button>
+                        {account.role !== 'admin' && (
                           <button
                             type="button"
                             className={styles.deleteAccountButton}
@@ -405,10 +486,10 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
                           >
                             Delete
                           </button>
-                        </>
-                      )}
-                    </div>
-                  )}
+                        )}
+                      </>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>

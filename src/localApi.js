@@ -608,23 +608,49 @@ async function handleBusiness(pathname, method, body) {
     const users = loadUsers()
       .filter((user) => user.account_status !== 'deleted')
       .sort((a, b) => b.created_at - a.created_at)
-      .map(({ id, display_name, email, role, account_status, created_at }) => (
-        { id, display_name, email, role, account_status, created_at }
+      .map((user) => (
+        {
+          id: user.id,
+          display_name: user.display_name,
+          email: user.email,
+          role: user.role,
+          account_status: user.account_status,
+          created_at: user.created_at,
+          password_protected: Boolean(user.password_hash && user.password_salt)
+        }
       ))
     return { status: 200, body: { users } }
   }
 
+  const passwordResetMatch = /^\/api\/staff\/users\/([^/]+)\/password$/.exec(pathname)
+  if (passwordResetMatch && method === 'POST') {
+    const actor = requireStaff(true)
+    const users = loadUsers()
+    const target = users.find((user) => user.id === decodeURIComponent(passwordResetMatch[1]) && user.account_status !== 'deleted')
+    if (!target) return { status: 404, body: { error: 'Account not found.' } }
+    if (target.id === actor.id) {
+      return { status: 409, body: { error: 'Use My profile to change your own password.' } }
+    }
+    if (typeof body.newPassword !== 'string' || body.newPassword.length < 8 || body.newPassword.length > 128) {
+      return { status: 400, body: { error: 'The new password must be between 8 and 128 characters.' } }
+    }
+    Object.assign(target, await createPasswordRecord(body.newPassword))
+    saveUsers(users)
+    return { status: 200, body: { ok: true, message: 'Password updated. The account must sign in again.' } }
+  }
+
   const userMatch = /^\/api\/staff\/users\/([^/]+)$/.exec(pathname)
   if (userMatch && ['PATCH', 'DELETE'].includes(method)) {
-    requireStaff(true)
+    const actor = requireStaff(true)
     const users = loadUsers()
     const target = users.find((user) => user.id === decodeURIComponent(userMatch[1]))
     if (!target || target.account_status === 'deleted') return { status: 404, body: { error: 'Account not found.' } }
-    if (target.role === 'admin') {
-      return { status: 403, body: { error: 'Administrator accounts cannot be changed from this dashboard.' } }
-    }
+    if (target.id === actor.id) return { status: 409, body: { error: 'Use My profile to change your own account.' } }
 
     if (method === 'DELETE') {
+      if (target.role === 'admin') {
+        return { status: 403, body: { error: 'Administrator accounts cannot be deleted from this dashboard.' } }
+      }
       target.display_name = 'Deleted account'
       target.email = `deleted+${target.id}@deleted.invalid`
       target.role = 'customer'
@@ -642,8 +668,8 @@ async function handleBusiness(pathname, method, body) {
       return { status: 200, body: { ok: true } }
     }
 
-    if (body.role !== undefined && !['customer', 'staff'].includes(body.role)) {
-      throw fail(400, 'Choose customer or staff access.')
+    if (body.role !== undefined && !['customer', 'staff', 'admin'].includes(body.role)) {
+      throw fail(400, 'Choose customer, staff, or admin access.')
     }
     if (body.active !== undefined && typeof body.active !== 'boolean') {
       throw fail(400, 'Choose whether this account should be active.')
@@ -651,11 +677,26 @@ async function handleBusiness(pathname, method, body) {
     if (body.role === undefined && body.active === undefined) {
       throw fail(400, 'Choose an account role or active status to update.')
     }
-    target.role = body.role ?? target.role
-    if (body.active !== undefined) target.account_status = body.active ? 'active' : 'deactivated'
+    const role = body.role ?? target.role
+    const accountStatus = body.active === undefined ? target.account_status : body.active ? 'active' : 'deactivated'
+    if (target.role === 'admin' && target.account_status === 'active' &&
+        (role !== 'admin' || accountStatus !== 'active') &&
+        users.filter((user) => user.role === 'admin' && user.account_status === 'active').length <= 1) {
+      return { status: 409, body: { error: 'At least one active administrator account must remain.' } }
+    }
+    target.role = role
+    target.account_status = accountStatus
     saveUsers(users)
-    const { id, display_name, email, role, account_status, created_at } = target
-    return { status: 200, body: { user: { id, display_name, email, role, account_status, created_at } } }
+    const { id, display_name, email, account_status, created_at } = target
+    return { status: 200, body: { user: {
+      id,
+      display_name,
+      email,
+      role,
+      account_status,
+      created_at,
+      password_protected: Boolean(target.password_hash && target.password_salt)
+    } } }
   }
 
   return { status: 404, body: { error: 'Order endpoint not found.' } }

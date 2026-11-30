@@ -281,9 +281,10 @@
   border-bottom: 1px solid #eee4dc;
 }
 
-.accountRow > span:first-child {
+.accountRow > .accountIdentity {
   display: grid;
-  gap: 4px;
+  justify-items: start;
+  gap: 5px;
   min-width: 0;
 }
 
@@ -296,6 +297,29 @@
   overflow-wrap: anywhere;
   color: #665b56;
   font-size: 11px;
+}
+
+.accountRole {
+  font-weight: 700;
+  text-transform: capitalize;
+}
+
+.accountRow .passwordProtected,
+.accountRow .passwordNeedsAttention {
+  border-radius: 12px;
+  padding: 4px 8px;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.accountRow .passwordProtected {
+  background: #e7f5ea;
+  color: #28633b;
+}
+
+.accountRow .passwordNeedsAttention {
+  background: #fff3e8;
+  color: #8a4b1e;
 }
 
 .adminBadge {
@@ -328,6 +352,37 @@
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 9px;
+}
+
+.passwordReset {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.passwordReset label {
+  display: grid;
+  gap: 4px;
+  color: #665b56;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.passwordReset input {
+  width: 150px;
+  min-height: 38px;
+  border: 1px solid #eadfd7;
+  border-radius: 5px;
+  padding: 7px 8px;
+  background: #fff;
+  color: #531718;
+  font: 500 12px 'Montserrat', sans-serif;
+}
+
+.passwordMessage {
+  flex-basis: 100%;
+  color: #28633b !important;
 }
 
 .accountStatusActive,
@@ -624,6 +679,7 @@
 
 :global([data-theme='dark']) .roleLabel select,
 :global([data-theme='dark']) .accountButton,
+:global([data-theme='dark']) .passwordReset input,
 :global([data-theme='dark']) .catalogField input,
 :global([data-theme='dark']) .mobileNav select {
   border-color: #334155;
@@ -634,6 +690,7 @@
 :global([data-theme='dark']) .roleLabel select:focus-visible,
 :global([data-theme='dark']) .accountButton:focus-visible,
 :global([data-theme='dark']) .deleteAccountButton:focus-visible,
+:global([data-theme='dark']) .passwordReset input:focus-visible,
 :global([data-theme='dark']) .catalogField input:focus-visible,
 :global([data-theme='dark']) .refresh:focus-visible,
 :global([data-theme='dark']) .action:focus-visible,
@@ -662,6 +719,14 @@
 
 :global([data-theme='dark']) .adminBadge {
   color: #fbbf24;
+}
+
+:global([data-theme='dark']) .passwordReset label {
+  color: #9aa8bb;
+}
+
+:global([data-theme='dark']) .passwordMessage {
+  color: #34d399 !important;
 }
 
 :global([data-theme='dark']) .makeAvailable {

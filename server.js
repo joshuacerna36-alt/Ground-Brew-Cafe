@@ -139,8 +139,9 @@ const statements = {
   findCustomerOrders: database.prepare('SELECT * FROM orders WHERE customer_id = ? ORDER BY created_at DESC LIMIT 100'),
   findStaffOrders: database.prepare("SELECT orders.*, users.display_name AS customer_name, CASE WHEN users.account_status = 'deleted' THEN '' ELSE users.email END AS customer_email FROM orders JOIN users ON users.id = orders.customer_id ORDER BY orders.created_at DESC LIMIT 500"),
   updateOrder: database.prepare('UPDATE orders SET status = ?, payment_status = ?, updated_at = ? WHERE id = ?'),
-  listUsers: database.prepare("SELECT id, display_name, email, role, account_status, created_at FROM users WHERE account_status != 'deleted' ORDER BY created_at DESC LIMIT 500"),
-  updateUserAccess: database.prepare("UPDATE users SET role = ?, account_status = ? WHERE id = ? AND role != 'admin' AND account_status != 'deleted'"),
+  listUsers: database.prepare("SELECT id, display_name, email, role, account_status, created_at, CASE WHEN length(password_hash) > 0 AND length(password_salt) > 0 THEN 1 ELSE 0 END AS password_protected FROM users WHERE account_status != 'deleted' ORDER BY created_at DESC LIMIT 500"),
+  updateUserAccess: database.prepare("UPDATE users SET role = ?, account_status = ? WHERE id = ? AND account_status != 'deleted'"),
+  countActiveAdmins: database.prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND account_status = 'active'"),
   deleteUserQuotes: database.prepare('DELETE FROM delivery_quotes WHERE customer_id = ?'),
   anonymizeUserOrders: database.prepare("UPDATE orders SET contact_phone = '', delivery_address = NULL WHERE customer_id = ?"),
   anonymizeUser: database.prepare("UPDATE users SET display_name = 'Deleted account', email = 'deleted+' || id || '@deleted.invalid', password_hash = ?, password_salt = ?, role = 'customer', account_status = 'deleted', profile_image = NULL WHERE id = ? AND role != 'admin'"),
@@ -775,17 +776,47 @@ async function handleOrders(request, response, pathname) {
     return sendJson(response, 200, { users: statements.listUsers.all() })
   }
 
+  const passwordResetMatch = /^\/api\/staff\/users\/([0-9a-f-]+)\/password$/.exec(pathname)
+  if (passwordResetMatch && request.method === 'POST') {
+    if (!isSameOrigin(request)) return sendJson(response, 403, { error: 'Cross-origin password resets are not allowed.' })
+    const actor = requireStaff(request, response, true)
+    if (!actor) return
+    if (!request.headers['content-type']?.toLowerCase().startsWith('application/json')) {
+      return sendJson(response, 415, { error: 'Password resets must be submitted as JSON.' })
+    }
+    const target = database.prepare("SELECT id, account_status FROM users WHERE id = ? AND account_status != 'deleted'").get(passwordResetMatch[1])
+    if (!target) return sendJson(response, 404, { error: 'Account not found.' })
+    if (target.id === actor.id) {
+      return sendJson(response, 409, { error: 'Use My profile to change your own password.' })
+    }
+    const body = await readJsonBody(request)
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : ''
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      return sendJson(response, 400, { error: 'The new password must be between 8 and 128 characters.' })
+    }
+    const salt = randomBytes(16)
+    const passwordHash = await scrypt(newPassword, salt, 64)
+    database.prepare('UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?')
+      .run(passwordHash.toString('base64url'), salt.toString('base64url'), target.id)
+    statements.deleteUserSessions.run(target.id)
+    return sendJson(response, 200, { ok: true, message: 'Password updated. The account must sign in again.' })
+  }
+
   const userMatch = /^\/api\/staff\/users\/([0-9a-f-]+)$/.exec(pathname)
   if (userMatch && ['PATCH', 'DELETE'].includes(request.method)) {
     if (!isSameOrigin(request)) return sendJson(response, 403, { error: 'Cross-origin account changes are not allowed.' })
-    if (!requireStaff(request, response, true)) return
+    const actor = requireStaff(request, response, true)
+    if (!actor) return
     const target = database.prepare('SELECT id, role, account_status FROM users WHERE id = ?').get(userMatch[1])
     if (!target || target.account_status === 'deleted') {
       return sendJson(response, 404, { error: 'Account not found.' })
     }
-    if (target.role === 'admin') return sendJson(response, 403, { error: 'Administrator accounts cannot be changed from this dashboard.' })
+    if (target.id === actor.id) return sendJson(response, 409, { error: 'Use My profile to change your own account.' })
 
     if (request.method === 'DELETE') {
+      if (target.role === 'admin') {
+        return sendJson(response, 403, { error: 'Administrator accounts cannot be deleted from this dashboard.' })
+      }
       const salt = randomBytes(16)
       const passwordHash = randomBytes(64)
       database.exec('BEGIN')
@@ -806,8 +837,8 @@ async function handleOrders(request, response, pathname) {
       return sendJson(response, 415, { error: 'Account updates must be submitted as JSON.' })
     }
     const body = await readJsonBody(request)
-    if (body.role !== undefined && !['customer', 'staff'].includes(body.role)) {
-      throw Object.assign(new Error('Choose customer or staff access.'), { status: 400 })
+    if (body.role !== undefined && !['customer', 'staff', 'admin'].includes(body.role)) {
+      throw Object.assign(new Error('Choose customer, staff, or admin access.'), { status: 400 })
     }
     if (body.active !== undefined && typeof body.active !== 'boolean') {
       throw Object.assign(new Error('Choose whether this account should be active.'), { status: 400 })
@@ -819,9 +850,14 @@ async function handleOrders(request, response, pathname) {
     const accountStatus = body.active === undefined
       ? target.account_status
       : body.active ? 'active' : 'deactivated'
+    if (target.role === 'admin' && target.account_status === 'active' &&
+        (role !== 'admin' || accountStatus !== 'active') &&
+        statements.countActiveAdmins.get().count <= 1) {
+      return sendJson(response, 409, { error: 'At least one active administrator account must remain.' })
+    }
     statements.updateUserAccess.run(role, accountStatus, target.id)
     if (accountStatus !== 'active') statements.deleteUserSessions.run(target.id)
-    const updated = database.prepare('SELECT id, display_name, email, role, account_status, created_at FROM users WHERE id = ?').get(target.id)
+    const updated = database.prepare("SELECT id, display_name, email, role, account_status, created_at, CASE WHEN length(password_hash) > 0 AND length(password_salt) > 0 THEN 1 ELSE 0 END AS password_protected FROM users WHERE id = ?").get(target.id)
     return sendJson(response, 200, { user: updated })
   }
 
