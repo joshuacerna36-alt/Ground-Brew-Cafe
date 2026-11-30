@@ -16,7 +16,7 @@ const port = Number(portArg === -1 ? process.env.PORT || 5173 : process.argv[por
 const host = hostArg === -1
   ? process.env.HOST || (production ? '0.0.0.0' : '127.0.0.1')
   : process.argv[hostArg + 1]
-const databasePath = path.resolve(process.env.DATABASE_PATH || path.join(rootDir, 'data', 'accounts.sqlite'))
+const databasePath = path.resolve(process.env.DATABASE_PATH || '/tmp/accounts.sqlite')
 const sessionCookie = 'grounded_session'
 const sessionDuration = 30 * 24 * 60 * 60
 const maxRequestBytes = 16 * 1024
