@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { createHmac } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer as createNetServer } from 'node:net'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -10,6 +11,7 @@ import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const testDemoAccountSecret = 'test-secret-for-sample-accounts-32-chars-minimum'
 
 async function reservePort() {
   const server = createNetServer()
@@ -31,7 +33,8 @@ async function startServer(databasePath) {
       DATABASE_PATH: databasePath,
       ADMIN_EMAIL: 'admin@example.test',
       ADMIN_PASSWORD: 'test-admin-pass-123',
-      SEED_DEMO_DATA: 'true'
+      SEED_DEMO_DATA: 'true',
+      DEMO_ACCOUNT_SECRET: testDemoAccountSecret
     },
     stdio: 'ignore'
   })
@@ -91,7 +94,7 @@ async function getDemoRecords(baseUrl) {
   }
 }
 
-test('Render demo seed creates ten staff-only accounts with five to ten future paid/unpaid preorders once', async () => {
+test('sample seed upgrades legacy data to ten login-enabled accounts with paid/unpaid menu orders once', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'grounded-brew-demo-seed-'))
   const databasePath = path.join(directory, 'accounts.sqlite')
   let child
@@ -142,6 +145,28 @@ test('Render demo seed creates ten staff-only accounts with five to ten future p
       ) VALUES ('real-order', 'GB-EXISTING', 'real-customer', '[]', 'pickup', ?, '00000000000',
         0, 0, 0, 'cash', 'unpaid', 'received', ?, ?)
     `).run(new Date(Date.now() + 86400000).toISOString(), Date.now(), Date.now())
+    database.prepare(`
+      INSERT INTO users (id, display_name, email, password_hash, password_salt, role, account_status, created_at)
+      VALUES ('legacy-sample', 'Demo Customer 01', 'demo-customer-01-oldbatch@example.invalid',
+        'legacy-hash', 'legacy-salt', 'customer', 'deactivated', ?)
+    `).run(Date.now())
+    database.prepare(`
+      INSERT INTO orders (
+        id, order_number, customer_id, items_json, fulfillment, scheduled_at, contact_phone,
+        subtotal_cents, delivery_fee_cents, total_cents, payment_method, payment_status,
+        status, created_at, updated_at
+      ) VALUES ('legacy-sample-order', 'DEMO-OLD-01', 'legacy-sample',
+        '[{"id":103,"name":"Old item","quantity":1,"unitPriceCents":22000,"lineTotalCents":22000}]',
+        'pickup', ?, '00000000000', 22000, 0, 22000, 'cash', 'unpaid', 'received', ?, ?)
+    `).run(new Date(Date.now() + 86400000).toISOString(), Date.now(), Date.now())
+    database.exec(`
+      ALTER TABLE users ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE orders ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0;
+      UPDATE users SET is_demo = 1 WHERE id = 'legacy-sample';
+      UPDATE orders SET is_demo = 1 WHERE id = 'legacy-sample-order';
+      CREATE TABLE app_seed_markers (seed_key TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
+    `)
+    database.prepare('INSERT INTO app_seed_markers (seed_key, created_at) VALUES (?, ?)').run('staff_demo_accounts_orders_v2', Date.now())
     database.close()
 
     let server = await startServer(databasePath)
@@ -149,19 +174,37 @@ test('Render demo seed creates ten staff-only accounts with five to ten future p
     const firstSeed = await getDemoRecords(server.baseUrl)
     assert.equal(firstSeed.users.length, 10)
     assert.ok(firstSeed.orders.length >= 50 && firstSeed.orders.length <= 100)
-    assert.ok(firstSeed.users.every((user) => user.account_status === 'deactivated'))
+    assert.ok(firstSeed.users.every((user) => user.account_status === 'active'))
     assert.ok(firstSeed.users.every((user) => user.email.endsWith('@example.invalid')))
+    assert.equal(firstSeed.users.find((user) => user.id === 'legacy-sample').email, 'sample-customer-01@example.invalid')
     assert.ok(firstSeed.orders.every((order) => Date.parse(order.scheduledAt) > Date.now()))
-    assert.ok(firstSeed.orders.every((order) => order.orderNumber.startsWith('DEMO-')))
+    assert.ok(firstSeed.orders.every((order) => order.orderNumber.startsWith('SAMPLE-')))
     for (const user of firstSeed.users) {
       const userOrders = firstSeed.orders.filter((order) => order.customerId === user.id)
       assert.ok(userOrders.length >= 5 && userOrders.length <= 10)
       assert.ok(userOrders.some((order) => order.paymentStatus === 'paid'))
       assert.ok(userOrders.some((order) => order.paymentStatus === 'unpaid'))
+      assert.ok(userOrders.every((order) => order.items.length >= 5 && order.items.length <= 10))
+      assert.ok(userOrders.every((order) => order.totalCents === order.items.reduce((total, item) => total + item.lineTotalCents, 0)))
     }
     assert.equal(firstSeed.realOrders.length, 1)
     assert.equal(firstSeed.realOrders[0].orderNumber, 'GB-EXISTING')
     assert.equal(firstSeed.realOrders[0].isDemo, false)
+
+    const sampleEmail = 'sample-customer-01@example.invalid'
+    const samplePassword = createHmac('sha256', testDemoAccountSecret).update(sampleEmail).digest('base64url')
+    const sampleLoginResponse = await fetch(`${server.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: sampleEmail, password: samplePassword })
+    })
+    assert.equal(sampleLoginResponse.status, 200)
+    const sampleCookie = sampleLoginResponse.headers.get('set-cookie').split(';')[0]
+    const customerOrdersResponse = await fetch(`${server.baseUrl}/api/orders`, { headers: { Cookie: sampleCookie } })
+    assert.equal(customerOrdersResponse.status, 200)
+    const customerOrders = (await customerOrdersResponse.json()).orders
+    assert.ok(customerOrders.length >= 5 && customerOrders.length <= 10)
+    assert.ok(customerOrders.every((order) => order.isDemo))
 
     const userIds = firstSeed.users.map((user) => user.id).sort()
     const orderIds = firstSeed.orders.map((order) => order.id).sort()

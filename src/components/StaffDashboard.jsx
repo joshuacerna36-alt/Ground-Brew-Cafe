@@ -281,7 +281,7 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
       {showOrders && (
         <>
         {orders.some((order) => order.isDemo) && (
-          <p className={styles.demoTotalsNote}>Demo records are visible below but excluded from business totals; paid status is simulated.</p>
+          <p className={styles.demoTotalsNote}>Sample records are visible below but excluded from business totals; paid status is simulated.</p>
         )}
         <section className={styles.orderSummary} aria-label={section === 'Payments' ? 'Payment totals' : 'Order totals'}>
           {section === 'Payments' ? (
@@ -380,14 +380,14 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
                 <p>3 Limaria Building Maa Road, Davao City, Philippines</p>
                 <p>(082) 298 5820 · groundedbrewcafe@gmail.com</p>
                 <p>Order receipt · {order.orderNumber}</p>
-                {order.isDemo && <p>DEMO SAMPLE — NOT A REAL ORDER OR PAYMENT</p>}
+                {order.isDemo && <p>SAMPLE ORDER — PAYMENT STATUS SIMULATED; NOT A REAL ORDER OR PAYMENT</p>}
                 <p>Placed {dateTime(order.createdAt)}</p>
               </div>
               <div className={styles.orderTop}>
                 <div>
                   <p className={styles.orderNumber}>
                     {order.orderNumber}
-                    {order.isDemo && <span className={styles.demoBadge}>Demo · no login</span>}
+                    {order.isDemo && <span className={styles.demoBadge}>Sample · login enabled</span>}
                   </p>
                   <h2>{order.customerName} <span>· {order.fulfillment}</span></h2>
                   <p>{order.customerEmail} · {order.contactPhone}</p>
@@ -427,7 +427,7 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
                 {order.deliveryAddress && <p>Delivery address: {order.deliveryAddress}</p>}
               </div>
               {order.isDemo && (
-                <p className={styles.demoTotalsNote}>Demo record. Its paid status is simulated and excluded from business totals.</p>
+                <p className={styles.demoTotalsNote}>Sample record. Its paid status is simulated and excluded from business totals.</p>
               )}
               {(order.requests || []).length > 0 && (
                 <section className={styles.requestList} data-receipt-controls="true" aria-label={`Customer requests for ${order.orderNumber}`}>
@@ -551,7 +551,7 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
                     <strong>{account.display_name}</strong>
                     <small>{account.email}</small>
                     <small className={styles.accountRole}>{account.role === 'admin' ? 'Admin' : account.role === 'staff' ? 'Staff' : 'Customer'}</small>
-                    {account.is_demo && <small className={styles.demoBadge}>Demo account · login disabled</small>}
+                    {account.is_demo && <small className={styles.demoBadge}>Sample account · login enabled</small>}
                     <small className={account.password_protected ? styles.passwordProtected : styles.passwordNeedsAttention}>
                       {account.password_protected ? 'Password protected' : 'Password not set'}
                     </small>

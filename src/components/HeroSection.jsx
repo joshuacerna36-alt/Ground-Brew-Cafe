@@ -137,8 +137,8 @@ const formatPHP = (cents) => new Intl.NumberFormat('en-PH', {
   style: 'currency',
   currency: 'PHP'
 }).format(cents / 100)
-const paymentStatusLabel = (status) => ({
-  paid: 'Paid',
+const paymentStatusLabel = (status, sample = false) => ({
+  paid: sample ? 'Paid · simulated' : 'Paid',
   unpaid: 'Unpaid',
   refunded: 'Refunded'
 }[String(status || '').toLowerCase()] || status)
@@ -1296,6 +1296,7 @@ const HeroSection = ({ customerDashboard = false }) => {
                     <div className={styles.orderHistoryHeading}>
                       <div>
                         <h2>{order.orderNumber}</h2>
+                        {order.isDemo && <p className={styles.orderHistoryMeta}>Sample order. Paid status is simulated; this is not a real transaction.</p>}
                         <p>{order.fulfillment === 'pickup' ? 'Pickup' : 'Delivery'} · {new Intl.DateTimeFormat('en-PH', {
                           dateStyle: 'medium',
                           timeStyle: 'short',
@@ -1303,7 +1304,7 @@ const HeroSection = ({ customerDashboard = false }) => {
                         }).format(new Date(order.scheduledAt))}</p>
                         <p>Order status: {order.status.replaceAll('_', ' ')}</p>
                       </div>
-                      <strong>{paymentStatusLabel(order.paymentStatus)}</strong>
+                      <strong>{paymentStatusLabel(order.paymentStatus, order.isDemo)}</strong>
                     </div>
                     <ul>
                       {order.items.map((item) => (
@@ -1317,7 +1318,7 @@ const HeroSection = ({ customerDashboard = false }) => {
                       )}
                     </div>
                     <p className={styles.orderHistoryTotal}>
-                      Total: {formatPHP(order.totalCents)} · Payment: {order.paymentMethod === 'maya' ? 'Maya' : order.paymentMethod === 'gcash' ? 'GCash online transfer' : 'Cash'} · {paymentStatusLabel(order.paymentStatus)}
+                      Total: {formatPHP(order.totalCents)} · Payment: {order.paymentMethod === 'maya' ? 'Maya' : order.paymentMethod === 'gcash' ? 'GCash online transfer' : 'Cash'} · {paymentStatusLabel(order.paymentStatus, order.isDemo)}
                     </p>
                     {order.deliveryAddress && <p className={styles.orderHistoryMeta}>Delivery address: {order.deliveryAddress}</p>}
                     <div className={styles.orderHistoryActions}>

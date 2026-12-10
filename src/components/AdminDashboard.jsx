@@ -76,10 +76,18 @@ function AnalyticsDashboard({ orders, users, onRefresh, loading, searchTerm, ove
   const [page, setPage] = useState(0)
   const [goalInput, setGoalInput] = useState(String(annualGoal))
   const [goalError, setGoalError] = useState('')
+  const [overviewDataMode, setOverviewDataMode] = useState('auto')
   useEffect(() => setGoalInput(String(annualGoal)), [annualGoal])
   const businessOrders = useMemo(() => orders.filter((order) => !order.isDemo), [orders])
+  const demoOrders = useMemo(() => orders.filter((order) => order.isDemo), [orders])
   const businessUsers = useMemo(() => users.filter((account) => !account.is_demo), [users])
-  const validOrders = useMemo(() => businessOrders.filter((order) => order.status !== 'cancelled'), [businessOrders])
+  const demoUsers = useMemo(() => users.filter((account) => account.is_demo), [users])
+  const showDemoPreview = overview && demoOrders.length > 0 && (
+    overviewDataMode === 'demo' || (overviewDataMode === 'auto' && businessOrders.length === 0)
+  )
+  const reportOrders = showDemoPreview ? demoOrders : businessOrders
+  const reportUsers = showDemoPreview ? demoUsers : businessUsers
+  const validOrders = useMemo(() => reportOrders.filter((order) => order.status !== 'cancelled'), [reportOrders])
   const now = Date.now()
   const manilaYear = Number(new Intl.DateTimeFormat('en-PH', { year: 'numeric', timeZone: 'Asia/Manila' }).format(new Date(now)))
   const yearStart = Date.parse(`${manilaYear}-01-01T00:00:00+08:00`)
@@ -99,9 +107,11 @@ function AnalyticsDashboard({ orders, users, onRefresh, loading, searchTerm, ove
   const sales = totalSales(currentOrders)
   const previousSales = totalSales(previousOrders)
   const salesTrend = previousSales ? ((sales - previousSales) / previousSales) * 100 : null
-  const outstanding = businessOrders.filter((order) => order.paymentStatus === 'unpaid' && order.status !== 'cancelled')
+  const unpaidOrders = reportOrders.filter((order) => order.paymentStatus === 'unpaid' && order.status !== 'cancelled')
+  const outstanding = unpaidOrders
     .reduce((total, order) => total + order.totalCents, 0)
-  const collected = businessOrders.filter((order) => order.paymentStatus === 'paid')
+  const paidOrders = reportOrders.filter((order) => order.paymentStatus === 'paid')
+  const collected = paidOrders
     .reduce((total, order) => total + order.totalCents, 0)
   const activeCustomers = businessUsers.filter((account) => account.role === 'customer' && account.account_status === 'active').length
   const currentNewCustomers = businessUsers.filter((account) => account.role === 'customer' && account.created_at >= currentStart).length
@@ -141,13 +151,13 @@ function AnalyticsDashboard({ orders, users, onRefresh, loading, searchTerm, ove
   const donutStyle = { '--pickup-percent': `${pickupPercent}%` }
   const filteredOrders = useMemo(() => {
     const query = searchTerm.trim().toLowerCase()
-    return [...orders]
+    return [...reportOrders]
       .filter((order) => !query || [order.orderNumber, order.customerName, order.customerEmail, order.status].some((value) => String(value || '').toLowerCase().includes(query)))
       .sort((left, right) => {
         const comparison = left[sortKey] > right[sortKey] ? 1 : left[sortKey] < right[sortKey] ? -1 : 0
         return comparison * (sortDirection === 'asc' ? 1 : -1)
       })
-  }, [orders, searchTerm, sortKey, sortDirection])
+  }, [reportOrders, searchTerm, sortKey, sortDirection])
   const pageSize = 6
   const pageCount = Math.max(1, Math.ceil(filteredOrders.length / pageSize))
   const visibleOrders = filteredOrders.slice(page * pageSize, (page + 1) * pageSize)
@@ -170,7 +180,7 @@ function AnalyticsDashboard({ orders, users, onRefresh, loading, searchTerm, ove
         <section className={styles.overviewSummary} aria-label="Overall business statistics">
           <div className={styles.overviewSummaryHeading}>
             <div><p>All-time business totals</p><h2>Overall performance</h2></div>
-            <span>Demo records excluded · paid revenue excludes cancelled orders</span>
+            <span>Sample records excluded · paid revenue excludes cancelled orders</span>
           </div>
           <div className={styles.overviewStats}>
             <article className={styles.overviewStat}><span>Customer accounts</span><strong>{number(customerAccounts)}</strong></article>
@@ -219,10 +229,30 @@ function AnalyticsDashboard({ orders, users, onRefresh, loading, searchTerm, ove
       )}
       <div className={styles.analyticsHeading}>
         <div>
-          <p>Business snapshot</p>
+          <p>{showDemoPreview ? 'Sample data preview' : 'Business snapshot'}</p>
           <h2>{range} overview</h2>
         </div>
         <div className={styles.analyticsActions}>
+          {overview && demoOrders.length > 0 && (
+            <div className={styles.rangeToggle} role="group" aria-label="Overview data">
+              <button
+                type="button"
+                className={!showDemoPreview ? styles.rangeActive : ''}
+                aria-pressed={!showDemoPreview}
+                onClick={() => { setOverviewDataMode('business'); setPage(0) }}
+              >
+                Business
+              </button>
+              <button
+                type="button"
+                className={showDemoPreview ? styles.rangeActive : ''}
+                aria-pressed={showDemoPreview}
+                onClick={() => { setOverviewDataMode('demo'); setPage(0) }}
+              >
+                Sample preview
+              </button>
+            </div>
+          )}
           <div className={styles.rangeToggle} aria-label="Analytics time range">
             {['Day', 'Week', 'Month', 'Year'].map((item) => (
               <button type="button" className={range === item ? styles.rangeActive : ''} key={item} onClick={() => { setRange(item); setPage(0) }}>{item}</button>
@@ -231,39 +261,48 @@ function AnalyticsDashboard({ orders, users, onRefresh, loading, searchTerm, ove
           <button type="button" className={styles.refresh} onClick={onRefresh} disabled={loading}>{loading ? 'Updating…' : 'Refresh'}</button>
         </div>
       </div>
+      {showDemoPreview && (
+        <p className={styles.demoPreviewNotice} role="note">
+          Sample preview only. Paid statuses and order values are simulated, not real payments or business revenue.
+        </p>
+      )}
 
       <div className={styles.metricGrid}>
         <article className={styles.metricCard}>
-          <div className={styles.metricTop}><span>Gross sales</span><i className={styles.metricIcon}>₱</i></div>
+          <div className={styles.metricTop}><span>{showDemoPreview ? 'Sample order value' : 'Gross sales'}</span><i className={styles.metricIcon}>₱</i></div>
           <strong>{currency(sales)}</strong>
           <p><span className={salesTrend !== null && salesTrend >= 0 ? styles.positive : styles.neutral}>{salesTrend === null ? '—' : `${salesTrend >= 0 ? '↑' : '↓'} ${Math.abs(salesTrend).toFixed(1)}%`}</span> {trendLabel.replace(/^[+-]?\d+(\.\d+)?% /, '')}</p>
           <MiniSparkline values={chartData.map((item) => item.value)} />
         </article>
         <article className={styles.metricCard}>
-          <div className={styles.metricTop}><span>Outstanding balance</span><i className={styles.metricIcon}>◷</i></div>
+          <div className={styles.metricTop}><span>{showDemoPreview ? 'Unpaid sample balance' : 'Outstanding balance'}</span><i className={styles.metricIcon}>◷</i></div>
           <strong>{currency(outstanding)}</strong>
-          <p><span className={outstanding ? styles.warning : styles.positive}>{number(businessOrders.filter((order) => order.paymentStatus === 'unpaid' && order.status !== 'cancelled').length)}</span> unpaid orders</p>
-          <MiniSparkline values={orders.slice(0, 12).map((order) => order.paymentStatus === 'unpaid' ? order.totalCents : 0)} />
+          <p><span className={outstanding ? styles.warning : styles.positive}>{number(unpaidOrders.length)}</span> {showDemoPreview ? 'unpaid sample orders' : 'unpaid orders'}</p>
+          <MiniSparkline values={reportOrders.slice(0, 12).map((order) => order.paymentStatus === 'unpaid' ? order.totalCents : 0)} />
         </article>
         <article className={styles.metricCard}>
-          <div className={styles.metricTop}><span>Payments received</span><i className={styles.metricIcon}>✓</i></div>
+          <div className={styles.metricTop}><span>{showDemoPreview ? 'Simulated payments' : 'Payments received'}</span><i className={styles.metricIcon}>✓</i></div>
           <strong>{currency(collected)}</strong>
-          <p><span className={styles.positive}>{number(businessOrders.filter((order) => order.paymentStatus === 'paid').length)}</span> paid orders</p>
-          <MiniSparkline values={orders.slice(0, 12).map((order) => order.paymentStatus === 'paid' ? order.totalCents : 0)} />
+          <p><span className={styles.positive}>{number(paidOrders.length)}</span> {showDemoPreview ? 'paid sample orders · simulated' : 'paid orders'}</p>
+          <MiniSparkline values={reportOrders.slice(0, 12).map((order) => order.paymentStatus === 'paid' ? order.totalCents : 0)} />
         </article>
         <article className={styles.metricCard}>
-          <div className={styles.metricTop}><span>Active customers</span><i className={styles.metricIcon}>◎</i></div>
-          <strong>{number(activeCustomers)}</strong>
-          <p><span className={customerChange !== null && customerChange >= 0 ? styles.positive : styles.neutral}>{customerChange === null ? '—' : `${customerChange >= 0 ? '↑' : '↓'} ${Math.abs(customerChange)}%`}</span> {number(currentNewCustomers)} new in period</p>
-          <MiniSparkline values={businessUsers.slice(0, 12).map((account) => account.role === 'customer' ? account.created_at : 0)} />
+          <div className={styles.metricTop}><span>{showDemoPreview ? 'Sample accounts' : 'Active customers'}</span><i className={styles.metricIcon}>◎</i></div>
+          <strong>{number(showDemoPreview ? demoUsers.filter((account) => account.role === 'customer').length : activeCustomers)}</strong>
+          <p>
+            {showDemoPreview
+              ? 'Login-enabled sample accounts'
+              : <><span className={customerChange !== null && customerChange >= 0 ? styles.positive : styles.neutral}>{customerChange === null ? '—' : `${customerChange >= 0 ? '↑' : '↓'} ${Math.abs(customerChange)}%`}</span> {number(currentNewCustomers)} new in period</>}
+          </p>
+          <MiniSparkline values={reportUsers.slice(0, 12).map((account) => account.role === 'customer' ? account.created_at : 0)} />
         </article>
       </div>
 
       <div className={styles.widgetGrid}>
         <section className={styles.chartCard} aria-label="Sales analytics chart">
           <div className={styles.widgetHeading}>
-            <div><h3>Sales performance</h3><p>Order value over the selected period</p></div>
-            <span className={styles.chartLegend}><i /> Sales</span>
+            <div><h3>{showDemoPreview ? 'Sample order activity' : 'Sales performance'}</h3><p>Order value over the selected period</p></div>
+            <span className={styles.chartLegend}><i /> {showDemoPreview ? 'Sample value' : 'Sales'}</span>
           </div>
           <div className={styles.chartWrap}>
             <svg className={styles.salesChart} viewBox="0 0 760 250" role="img" aria-label={`${range} sales chart`}>
@@ -278,7 +317,7 @@ function AnalyticsDashboard({ orders, users, onRefresh, loading, searchTerm, ove
         </section>
 
         <section className={styles.venueCard}>
-          <div className={styles.widgetHeading}><div><h3>Order venue</h3><p>Pickup and delivery mix</p></div><AdminIcon name="orders" /></div>
+          <div className={styles.widgetHeading}><div><h3>{showDemoPreview ? 'Sample order venue' : 'Order venue'}</h3><p>Pickup and delivery mix</p></div><AdminIcon name="orders" /></div>
           <div className={styles.venueBody}>
             <div className={styles.donut} style={donutStyle}><span>{number(venueTotal)}<small>orders</small></span></div>
             <div className={styles.venueLegend}>
@@ -286,13 +325,13 @@ function AnalyticsDashboard({ orders, users, onRefresh, loading, searchTerm, ove
               <p><i className={styles.deliveryDot} />Delivery <strong>{number(venueDelivery)}</strong><small>{venueTotal ? 100 - pickupPercent : 0}%</small></p>
             </div>
           </div>
-          <div className={styles.collectedNote}><span>Collected balance</span><strong>{currency(collected)}</strong></div>
+          <div className={styles.collectedNote}><span>{showDemoPreview ? 'Simulated paid value' : 'Collected balance'}</span><strong>{currency(collected)}</strong></div>
         </section>
       </div>
 
       <section className={styles.activityCard}>
         <div className={styles.widgetHeading}>
-          <div><h3>Recent transactions</h3><p>Latest orders and payment status</p></div>
+          <div><h3>{showDemoPreview ? 'Sample orders' : 'Recent transactions'}</h3><p>{showDemoPreview ? 'Simulated paid/unpaid statuses · no real payments' : 'Latest business orders and payment status'}</p></div>
           <span className={styles.activityCount}>{number(filteredOrders.length)} orders</span>
         </div>
         <div className={styles.tableScroll}>
@@ -311,13 +350,15 @@ function AnalyticsDashboard({ orders, users, onRefresh, loading, searchTerm, ove
                 <tr key={order.id}>
                   <td>
                     <strong>{order.orderNumber}</strong>
-                    {order.isDemo && <small className={styles.demoBadge}>DEMO · simulated payment</small>}
+                    {order.isDemo && <small className={styles.demoBadge}>SAMPLE · simulated payment</small>}
                   </td>
                   <td>{order.customerName || 'Customer'}</td>
                   <td>{dateLabel(order.createdAt, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</td>
                   <td>{order.fulfillment === 'pickup' ? 'Pickup' : 'Delivery'}</td>
                   <td><span className={`${styles.tableStatus} ${styles[`status_${order.status}`] || ''}`}>{statusNames[order.status] || order.status}</span></td>
-                  <td>{order.paymentStatus === 'paid' ? 'Paid' : order.paymentStatus === 'refunded' ? 'Refunded' : 'Due'}</td>
+                  <td>{order.paymentStatus === 'paid'
+                    ? (showDemoPreview ? 'Paid · simulated' : 'Paid')
+                    : order.paymentStatus === 'refunded' ? 'Refunded' : 'Due'}</td>
                   <td className={styles.amountCell}>{currency(order.totalCents)}</td>
                 </tr>
               ))}

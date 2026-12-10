@@ -774,6 +774,17 @@
   gap: 9px;
 }
 
+.demoPreviewNotice {
+  margin: -8px 0 0;
+  border: 1px solid rgba(251, 191, 36, .28);
+  border-radius: 8px;
+  padding: 9px 12px;
+  background: rgba(251, 191, 36, .07);
+  color: var(--amber);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
 .rangeToggle {
   display: flex;
   gap: 2px;

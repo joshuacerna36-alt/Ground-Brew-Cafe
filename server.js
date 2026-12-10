@@ -1,6 +1,6 @@
 import { createServer as createHttpServer } from 'node:http'
-import { createReadStream, existsSync, mkdirSync, statSync } from 'node:fs'
-import { createHash, randomBytes, randomInt, randomUUID, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto'
+import { createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
+import { createHash, createHmac, randomBytes, randomInt, randomUUID, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto'
 import { promisify } from 'node:util'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -570,50 +570,131 @@ function demoScheduledAt(now) {
   return `${parts.year}-${parts.month}-${parts.day}T${hour}:${minute}:00+08:00`
 }
 
+function sampleAccountEmail(accountNumber) {
+  return `sample-customer-${accountNumber}@example.invalid`
+}
+
+function sampleAccountPassword(email, secret) {
+  return createHmac('sha256', secret).update(email).digest('base64url')
+}
+
+function createSampleOrderItems(productIds) {
+  const availableProductIds = [...productIds]
+  const itemCount = randomInt(5, 11)
+  const items = []
+
+  for (let index = 0; index < itemCount; index += 1) {
+    const [productId] = availableProductIds.splice(randomInt(0, availableProductIds.length), 1)
+    const product = orderCatalog.get(productId)
+    if (!product) throw new Error(`Sample seed catalog item ${productId} does not exist.`)
+
+    const quantity = randomInt(1, 4)
+    items.push({
+      id: productId,
+      name: product.name,
+      quantity,
+      unitPriceCents: product.priceCents,
+      lineTotalCents: product.priceCents * quantity
+    })
+  }
+
+  return {
+    items,
+    subtotalCents: items.reduce((total, item) => total + item.lineTotalCents, 0)
+  }
+}
+
+function writeLocalSampleCredentials(secret) {
+  if (production || process.env.NODE_ENV === 'test') return
+
+  const credentials = Array.from({ length: 10 }, (_, index) => {
+    const email = sampleAccountEmail(String(index + 1).padStart(2, '0'))
+    return `${email}\t${sampleAccountPassword(email, secret)}`
+  })
+  const contents = [
+    'Grounded Brew Café sample account credentials',
+    'These are test accounts with sample orders; paid statuses are simulated.',
+    'The same DEMO_ACCOUNT_SECRET must be set on the local server and Render.',
+    'Format: email<TAB>password',
+    '',
+    ...credentials
+  ].join('\n')
+
+  writeFileSync(path.join(rootDir, '.sample-account-credentials.txt'), `${contents}\n`, { mode: 0o600 })
+}
+
 async function seedDemoData() {
   if (process.env.SEED_DEMO_DATA !== 'true') return
 
-  const seedKey = 'staff_demo_accounts_orders_v2'
+  const accountSecret = process.env.DEMO_ACCOUNT_SECRET || ''
+  if (accountSecret.length < 32 || accountSecret.length > 256) {
+    throw new Error('Set DEMO_ACCOUNT_SECRET to a private value between 32 and 256 characters to enable sample account logins.')
+  }
+
+  const seedKey = 'staff_sample_accounts_orders_v3'
   const findSeed = database.prepare('SELECT seed_key FROM app_seed_markers WHERE seed_key = ?')
   if (findSeed.get(seedKey)) return
 
   const now = Date.now()
-  const batchId = randomBytes(3).toString('hex').toUpperCase()
   const productIds = [103, 104, 105, 106, 107, 108, 113, 114, 115, 116, 117, 203, 204, 205, 206, 207, 208, 301, 302, 303, 304]
   const findDemoAccounts = database.prepare(`
     SELECT id, display_name, email, created_at FROM users
-    WHERE is_demo = 1 AND role = 'customer' AND email LIKE 'demo-customer-%@example.invalid'
+    WHERE is_demo = 1 AND role = 'customer'
+      AND (email LIKE 'demo-customer-%@example.invalid' OR email LIKE 'sample-customer-%@example.invalid')
     ORDER BY created_at, email LIMIT 10
   `)
   const existingAccounts = findDemoAccounts.all()
   const usedAccountNumbers = new Set(existingAccounts
-    .map((account) => /^Demo Customer (\d{2})$/.exec(account.display_name)?.[1])
+    .map((account) => /(?:Demo|Sample) Customer (\d{2})$/.exec(account.display_name)?.[1])
     .filter(Boolean))
   const missingAccountNumbers = Array.from({ length: 10 }, (_, index) => String(index + 1).padStart(2, '0'))
     .filter((accountNumber) => !usedAccountNumbers.has(accountNumber))
   const newAccounts = await Promise.all(missingAccountNumbers.map(async (accountNumber) => {
+    const email = sampleAccountEmail(accountNumber)
     const passwordSalt = randomBytes(16)
-    const unusablePassword = randomBytes(32).toString('base64url')
-    const passwordHash = await scrypt(unusablePassword, passwordSalt, 64)
+    const passwordHash = await scrypt(sampleAccountPassword(email, accountSecret), passwordSalt, 64)
     return {
-      name: `Demo Customer ${accountNumber}`,
-      email: `demo-customer-${accountNumber}-${batchId.toLowerCase()}@example.invalid`,
+      number: accountNumber,
+      name: `Sample Customer ${accountNumber}`,
+      email,
+      passwordHash: passwordHash.toString('base64url'),
+      passwordSalt: passwordSalt.toString('base64url')
+    }
+  }))
+  const existingAccountUpgrades = await Promise.all(existingAccounts.map(async (account) => {
+    const accountNumber = /(?:Demo|Sample) Customer (\d{2})$/.exec(account.display_name)?.[1]
+    if (!accountNumber) throw new Error(`Cannot identify sample account number for ${account.email}.`)
+    const email = sampleAccountEmail(accountNumber)
+    const passwordSalt = randomBytes(16)
+    const passwordHash = await scrypt(sampleAccountPassword(email, accountSecret), passwordSalt, 64)
+    return {
+      id: account.id,
+      accountNumber,
+      email,
       passwordHash: passwordHash.toString('base64url'),
       passwordSalt: passwordSalt.toString('base64url')
     }
   }))
 
   database.exec('BEGIN IMMEDIATE')
+  let transactionOpen = true
   try {
     if (findSeed.get(seedKey)) {
       database.exec('COMMIT')
+      transactionOpen = false
       return
     }
 
     const insertUser = database.prepare(`
       INSERT INTO users (
         id, display_name, email, password_hash, password_salt, role, account_status, created_at, is_demo
-      ) VALUES (?, ?, ?, ?, ?, 'customer', 'deactivated', ?, 1)
+      ) VALUES (?, ?, ?, ?, ?, 'customer', 'active', ?, 1)
+    `)
+    const updateUser = database.prepare(`
+      UPDATE users
+      SET display_name = ?, email = ?, password_hash = ?, password_salt = ?,
+          account_status = 'active', email_verified = 1
+      WHERE id = ? AND is_demo = 1
     `)
     const insertOrder = database.prepare(`
       INSERT INTO orders (
@@ -622,15 +703,34 @@ async function seedDemoData() {
         total_cents, payment_method, payment_status, status, created_at, updated_at, is_demo
       ) VALUES (?, ?, ?, ?, 'pickup', ?, '00000000000', NULL, NULL, ?, 0, ?, 'cash', ?, ?, ?, ?, 1)
     `)
+    const updateOrder = database.prepare(`
+      UPDATE orders
+      SET order_number = ?, items_json = ?, subtotal_cents = ?, total_cents = ?, updated_at = ?
+      WHERE id = ? AND is_demo = 1
+    `)
 
     const accounts = findDemoAccounts.all()
     const accountNumbers = new Set(accounts
-      .map((account) => /^Demo Customer (\d{2})$/.exec(account.display_name)?.[1])
+      .map((account) => /(?:Demo|Sample) Customer (\d{2})$/.exec(account.display_name)?.[1])
       .filter(Boolean))
+    for (const account of existingAccountUpgrades) {
+      const { accountNumber, email } = account
+      const conflict = database.prepare('SELECT id FROM users WHERE email = ? COLLATE NOCASE AND id != ?').get(email, account.id)
+      if (conflict) throw new Error(`Cannot use ${email} for a sample account because another account already owns that email.`)
+      updateUser.run(
+        `Sample Customer ${accountNumber}`,
+        email,
+        account.passwordHash,
+        account.passwordSalt,
+        account.id
+      )
+    }
+
     for (const account of newAccounts) {
       if (accounts.length >= 10) break
-      const accountNumber = /^Demo Customer (\d{2})$/.exec(account.name)?.[1]
-      if (accountNumbers.has(accountNumber)) continue
+      if (accountNumbers.has(account.number)) continue
+      const conflict = database.prepare('SELECT id FROM users WHERE email = ? COLLATE NOCASE').get(account.email)
+      if (conflict) throw new Error(`Cannot create sample account ${account.email} because another account already owns that email.`)
       insertUser.run(
         randomUUID(),
         account.name,
@@ -639,7 +739,7 @@ async function seedDemoData() {
         account.passwordSalt,
         now,
       )
-      accountNumbers.add(accountNumber)
+      accountNumbers.add(account.number)
     }
 
     for (const account of findDemoAccounts.all()) {
@@ -670,13 +770,14 @@ async function seedDemoData() {
         }
       }
 
-      for (let sequence = existingOrders.length + 1; sequence <= targetCount; sequence += 1) {
-        const productId = productIds[randomInt(0, productIds.length)]
-        const product = orderCatalog.get(productId)
-        if (!product) throw new Error(`Demo seed catalog item ${productId} does not exist.`)
+      existingOrders.forEach((order, index) => {
+        const { items, subtotalCents } = createSampleOrderItems(productIds)
+        const orderNumber = `SAMPLE-${account.id.slice(0, 8).toUpperCase()}-${String(index + 1).padStart(2, '0')}`
+        updateOrder.run(orderNumber, JSON.stringify(items), subtotalCents, subtotalCents, now, order.id)
+      })
 
-        const quantity = randomInt(1, 4)
-        const lineTotalCents = product.priceCents * quantity
+      for (let sequence = existingOrders.length + 1; sequence <= targetCount; sequence += 1) {
+        const { items, subtotalCents } = createSampleOrderItems(productIds)
         let paymentStatus
         if (!hasPaid) {
           paymentStatus = 'paid'
@@ -692,18 +793,12 @@ async function seedDemoData() {
         const orderId = randomUUID()
         insertOrder.run(
           orderId,
-          `DEMO-${account.id.slice(0, 8).toUpperCase()}-${String(sequence).padStart(2, '0')}`,
+          `SAMPLE-${account.id.slice(0, 8).toUpperCase()}-${String(sequence).padStart(2, '0')}`,
           account.id,
-          JSON.stringify([{
-            id: productId,
-            name: product.name,
-            quantity,
-            unitPriceCents: product.priceCents,
-            lineTotalCents
-          }]),
+          JSON.stringify(items),
           demoScheduledAt(now),
-          lineTotalCents,
-          lineTotalCents,
+          subtotalCents,
+          subtotalCents,
           paymentStatus,
           randomInt(0, 2) ? 'received' : 'confirmed',
           createdAt,
@@ -714,11 +809,13 @@ async function seedDemoData() {
 
     database.prepare('INSERT INTO app_seed_markers (seed_key, created_at) VALUES (?, ?)').run(seedKey, now)
     database.exec('COMMIT')
-    console.log('Created or updated 10 staff-only demo customer accounts with 5–10 scheduled orders each.')
+    transactionOpen = false
   } catch (error) {
-    database.exec('ROLLBACK')
+    if (transactionOpen) database.exec('ROLLBACK')
     throw error
   }
+  writeLocalSampleCredentials(accountSecret)
+  console.log('Created or upgraded 10 login-enabled sample customer accounts with 5–10 scheduled orders each.')
 }
 
 function getApplicationConfig() {
