@@ -1200,6 +1200,15 @@
   font-weight: 650;
 }
 
+.demoBadge {
+  display: block;
+  margin-top: 4px;
+  color: #b45309;
+  font-size: 8px;
+  font-weight: 750;
+  letter-spacing: .04em;
+}
+
 .tableStatus {
   display: inline-flex;
   border-radius: 15px;

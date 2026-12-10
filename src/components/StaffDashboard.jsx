@@ -258,6 +258,7 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
       return matchesPayment && matchesSearch
     })
   }, [orders, searchTerm, section, paymentFilter])
+  const businessOrders = useMemo(() => orders.filter((order) => !order.isDemo), [orders])
   const visibleUsers = useMemo(() => {
     const query = searchTerm.trim().toLowerCase()
     return users.filter((account) => !query || [account.display_name, account.email, account.role].some((value) => String(value || '').toLowerCase().includes(query)))
@@ -278,22 +279,27 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
 
       {error && <p className={styles.error} role="alert">{error}</p>}
       {showOrders && (
+        <>
+        {orders.some((order) => order.isDemo) && (
+          <p className={styles.demoTotalsNote}>Demo records are visible below but excluded from business totals; paid status is simulated.</p>
+        )}
         <section className={styles.orderSummary} aria-label={section === 'Payments' ? 'Payment totals' : 'Order totals'}>
           {section === 'Payments' ? (
             <>
-              <article><span>Payments confirmed</span><strong>{currency(orders.filter((order) => order.paymentStatus === 'paid').reduce((sum, order) => sum + order.totalCents, 0))}</strong><small>{orders.filter((order) => order.paymentStatus === 'paid').length} paid orders</small></article>
-              <article><span>Pending payments</span><strong>{currency(orders.filter((order) => order.paymentStatus === 'unpaid' && order.status !== 'cancelled').reduce((sum, order) => sum + order.totalCents, 0))}</strong><small>{orders.filter((order) => order.paymentStatus === 'unpaid' && order.status !== 'cancelled').length} unpaid orders</small></article>
-              <article><span>Refunded</span><strong>{currency(orders.filter((order) => order.paymentStatus === 'refunded').reduce((sum, order) => sum + order.totalCents, 0))}</strong><small>{orders.filter((order) => order.paymentStatus === 'refunded').length} refunded orders</small></article>
+              <article><span>Payments confirmed</span><strong>{currency(businessOrders.filter((order) => order.paymentStatus === 'paid').reduce((sum, order) => sum + order.totalCents, 0))}</strong><small>{businessOrders.filter((order) => order.paymentStatus === 'paid').length} paid orders</small></article>
+              <article><span>Pending payments</span><strong>{currency(businessOrders.filter((order) => order.paymentStatus === 'unpaid' && order.status !== 'cancelled').reduce((sum, order) => sum + order.totalCents, 0))}</strong><small>{businessOrders.filter((order) => order.paymentStatus === 'unpaid' && order.status !== 'cancelled').length} unpaid orders</small></article>
+              <article><span>Refunded</span><strong>{currency(businessOrders.filter((order) => order.paymentStatus === 'refunded').reduce((sum, order) => sum + order.totalCents, 0))}</strong><small>{businessOrders.filter((order) => order.paymentStatus === 'refunded').length} refunded orders</small></article>
             </>
           ) : (
             <>
-              <article><span>Orders</span><strong>{orders.length}</strong><small>All statuses</small></article>
-              <article><span>New / pending</span><strong>{orders.filter((order) => order.status === 'received').length}</strong><small>Awaiting confirmation</small></article>
-              <article><span>Confirmed / in progress</span><strong>{orders.filter((order) => ['confirmed', 'preparing', 'ready', 'out_for_delivery'].includes(order.status)).length}</strong><small>Being fulfilled</small></article>
-              <article><span>Order value</span><strong>{currency(orders.filter((order) => order.status !== 'cancelled').reduce((sum, order) => sum + order.totalCents, 0))}</strong><small>Excludes cancelled orders</small></article>
+              <article><span>Orders</span><strong>{businessOrders.length}</strong><small>All statuses</small></article>
+              <article><span>New / pending</span><strong>{businessOrders.filter((order) => order.status === 'received').length}</strong><small>Awaiting confirmation</small></article>
+              <article><span>Confirmed / in progress</span><strong>{businessOrders.filter((order) => ['confirmed', 'preparing', 'ready', 'out_for_delivery'].includes(order.status)).length}</strong><small>Being fulfilled</small></article>
+              <article><span>Order value</span><strong>{currency(businessOrders.filter((order) => order.status !== 'cancelled').reduce((sum, order) => sum + order.totalCents, 0))}</strong><small>Excludes cancelled orders</small></article>
             </>
           )}
         </section>
+        </>
       )}
       {showMenu ? (
         <section className={styles.catalogAdmin} aria-label="Menu and inventory">
@@ -374,11 +380,15 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
                 <p>3 Limaria Building Maa Road, Davao City, Philippines</p>
                 <p>(082) 298 5820 · groundedbrewcafe@gmail.com</p>
                 <p>Order receipt · {order.orderNumber}</p>
+                {order.isDemo && <p>DEMO SAMPLE — NOT A REAL ORDER OR PAYMENT</p>}
                 <p>Placed {dateTime(order.createdAt)}</p>
               </div>
               <div className={styles.orderTop}>
                 <div>
-                  <p className={styles.orderNumber}>{order.orderNumber}</p>
+                  <p className={styles.orderNumber}>
+                    {order.orderNumber}
+                    {order.isDemo && <span className={styles.demoBadge}>Demo · no login</span>}
+                  </p>
                   <h2>{order.customerName} <span>· {order.fulfillment}</span></h2>
                   <p>{order.customerEmail} · {order.contactPhone}</p>
                 </div>
@@ -416,6 +426,9 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
                 <p>Order status: {statusLabels[order.status] || order.status}</p>
                 {order.deliveryAddress && <p>Delivery address: {order.deliveryAddress}</p>}
               </div>
+              {order.isDemo && (
+                <p className={styles.demoTotalsNote}>Demo record. Its paid status is simulated and excluded from business totals.</p>
+              )}
               {(order.requests || []).length > 0 && (
                 <section className={styles.requestList} data-receipt-controls="true" aria-label={`Customer requests for ${order.orderNumber}`}>
                   <h3>Customer requests</h3>
@@ -474,7 +487,7 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
                     Print / save receipt
                   </button>
                 )}
-                {getNextStatuses(order).map((status) => (
+                {!order.isDemo && getNextStatuses(order).map((status) => (
                   <button
                     type="button"
                     key={status}
@@ -485,7 +498,7 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
                     {status === 'cancelled' ? 'Cancel order' : statusLabels[status]}
                   </button>
                 ))}
-                {order.paymentStatus === 'unpaid' && (
+                {!order.isDemo && order.paymentStatus === 'unpaid' && (
                   <button
                     type="button"
                     className={styles.action}
@@ -495,7 +508,7 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
                     Mark paid
                   </button>
                 )}
-                {order.paymentStatus === 'paid' && (
+                {!order.isDemo && order.paymentStatus === 'paid' && (
                   <button
                     type="button"
                     className={styles.cancel}
@@ -538,6 +551,7 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
                     <strong>{account.display_name}</strong>
                     <small>{account.email}</small>
                     <small className={styles.accountRole}>{account.role === 'admin' ? 'Admin' : account.role === 'staff' ? 'Staff' : 'Customer'}</small>
+                    {account.is_demo && <small className={styles.demoBadge}>Demo account · login disabled</small>}
                     <small className={account.password_protected ? styles.passwordProtected : styles.passwordNeedsAttention}>
                       {account.password_protected ? 'Password protected' : 'Password not set'}
                     </small>

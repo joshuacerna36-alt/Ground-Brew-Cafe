@@ -77,14 +77,16 @@ function AnalyticsDashboard({ orders, users, onRefresh, loading, searchTerm, ove
   const [goalInput, setGoalInput] = useState(String(annualGoal))
   const [goalError, setGoalError] = useState('')
   useEffect(() => setGoalInput(String(annualGoal)), [annualGoal])
-  const validOrders = useMemo(() => orders.filter((order) => order.status !== 'cancelled'), [orders])
+  const businessOrders = useMemo(() => orders.filter((order) => !order.isDemo), [orders])
+  const businessUsers = useMemo(() => users.filter((account) => !account.is_demo), [users])
+  const validOrders = useMemo(() => businessOrders.filter((order) => order.status !== 'cancelled'), [businessOrders])
   const now = Date.now()
   const manilaYear = Number(new Intl.DateTimeFormat('en-PH', { year: 'numeric', timeZone: 'Asia/Manila' }).format(new Date(now)))
   const yearStart = Date.parse(`${manilaYear}-01-01T00:00:00+08:00`)
-  const customerAccounts = users.filter((account) => account.role === 'customer').length
-  const allTimePaid = orders.filter((order) => order.paymentStatus === 'paid')
+  const customerAccounts = businessUsers.filter((account) => account.role === 'customer').length
+  const allTimePaid = businessOrders.filter((order) => order.paymentStatus === 'paid')
     .reduce((total, order) => total + order.totalCents, 0)
-  const yearPaid = orders.filter((order) => order.paymentStatus === 'paid' && order.createdAt >= yearStart)
+  const yearPaid = businessOrders.filter((order) => order.paymentStatus === 'paid' && order.createdAt >= yearStart)
     .reduce((total, order) => total + order.totalCents, 0)
   const goalPercent = annualGoal > 0 ? Math.min(100, Math.round((yearPaid / (annualGoal * 100)) * 100)) : 0
   const goalMilestones = [25, 50, 75, 100]
@@ -97,13 +99,13 @@ function AnalyticsDashboard({ orders, users, onRefresh, loading, searchTerm, ove
   const sales = totalSales(currentOrders)
   const previousSales = totalSales(previousOrders)
   const salesTrend = previousSales ? ((sales - previousSales) / previousSales) * 100 : null
-  const outstanding = orders.filter((order) => order.paymentStatus === 'unpaid' && order.status !== 'cancelled')
+  const outstanding = businessOrders.filter((order) => order.paymentStatus === 'unpaid' && order.status !== 'cancelled')
     .reduce((total, order) => total + order.totalCents, 0)
-  const collected = orders.filter((order) => order.paymentStatus === 'paid')
+  const collected = businessOrders.filter((order) => order.paymentStatus === 'paid')
     .reduce((total, order) => total + order.totalCents, 0)
-  const activeCustomers = users.filter((account) => account.role === 'customer' && account.account_status === 'active').length
-  const currentNewCustomers = users.filter((account) => account.role === 'customer' && account.created_at >= currentStart).length
-  const previousNewCustomers = users.filter((account) => account.role === 'customer' && account.created_at >= previousStart && account.created_at < currentStart).length
+  const activeCustomers = businessUsers.filter((account) => account.role === 'customer' && account.account_status === 'active').length
+  const currentNewCustomers = businessUsers.filter((account) => account.role === 'customer' && account.created_at >= currentStart).length
+  const previousNewCustomers = businessUsers.filter((account) => account.role === 'customer' && account.created_at >= previousStart && account.created_at < currentStart).length
   const customerChange = previousNewCustomers ? Math.round(((currentNewCustomers - previousNewCustomers) / previousNewCustomers) * 100) : null
 
   const chartData = useMemo(() => {
@@ -168,13 +170,13 @@ function AnalyticsDashboard({ orders, users, onRefresh, loading, searchTerm, ove
         <section className={styles.overviewSummary} aria-label="Overall business statistics">
           <div className={styles.overviewSummaryHeading}>
             <div><p>All-time business totals</p><h2>Overall performance</h2></div>
-            <span>Paid revenue · excludes cancelled orders</span>
+            <span>Demo records excluded · paid revenue excludes cancelled orders</span>
           </div>
           <div className={styles.overviewStats}>
             <article className={styles.overviewStat}><span>Customer accounts</span><strong>{number(customerAccounts)}</strong></article>
             <article className={styles.overviewStat}><span>Confirmed revenue</span><strong>{currency(allTimePaid)}</strong></article>
-            <article className={styles.overviewStat}><span>Total orders</span><strong>{number(orders.length)}</strong></article>
-            <article className={styles.overviewStat}><span>Completed orders</span><strong>{number(orders.filter((order) => order.status === 'completed').length)}</strong></article>
+            <article className={styles.overviewStat}><span>Total orders</span><strong>{number(businessOrders.length)}</strong></article>
+            <article className={styles.overviewStat}><span>Completed orders</span><strong>{number(businessOrders.filter((order) => order.status === 'completed').length)}</strong></article>
           </div>
           <div className={styles.goalCard}>
             <div className={styles.goalHeading}>
@@ -240,20 +242,20 @@ function AnalyticsDashboard({ orders, users, onRefresh, loading, searchTerm, ove
         <article className={styles.metricCard}>
           <div className={styles.metricTop}><span>Outstanding balance</span><i className={styles.metricIcon}>◷</i></div>
           <strong>{currency(outstanding)}</strong>
-          <p><span className={outstanding ? styles.warning : styles.positive}>{number(orders.filter((order) => order.paymentStatus === 'unpaid' && order.status !== 'cancelled').length)}</span> unpaid orders</p>
+          <p><span className={outstanding ? styles.warning : styles.positive}>{number(businessOrders.filter((order) => order.paymentStatus === 'unpaid' && order.status !== 'cancelled').length)}</span> unpaid orders</p>
           <MiniSparkline values={orders.slice(0, 12).map((order) => order.paymentStatus === 'unpaid' ? order.totalCents : 0)} />
         </article>
         <article className={styles.metricCard}>
           <div className={styles.metricTop}><span>Payments received</span><i className={styles.metricIcon}>✓</i></div>
           <strong>{currency(collected)}</strong>
-          <p><span className={styles.positive}>{number(orders.filter((order) => order.paymentStatus === 'paid').length)}</span> paid orders</p>
+          <p><span className={styles.positive}>{number(businessOrders.filter((order) => order.paymentStatus === 'paid').length)}</span> paid orders</p>
           <MiniSparkline values={orders.slice(0, 12).map((order) => order.paymentStatus === 'paid' ? order.totalCents : 0)} />
         </article>
         <article className={styles.metricCard}>
           <div className={styles.metricTop}><span>Active customers</span><i className={styles.metricIcon}>◎</i></div>
           <strong>{number(activeCustomers)}</strong>
           <p><span className={customerChange !== null && customerChange >= 0 ? styles.positive : styles.neutral}>{customerChange === null ? '—' : `${customerChange >= 0 ? '↑' : '↓'} ${Math.abs(customerChange)}%`}</span> {number(currentNewCustomers)} new in period</p>
-          <MiniSparkline values={users.slice(0, 12).map((account) => account.role === 'customer' ? account.created_at : 0)} />
+          <MiniSparkline values={businessUsers.slice(0, 12).map((account) => account.role === 'customer' ? account.created_at : 0)} />
         </article>
       </div>
 
@@ -307,7 +309,10 @@ function AnalyticsDashboard({ orders, users, onRefresh, loading, searchTerm, ove
             <tbody>
               {visibleOrders.map((order) => (
                 <tr key={order.id}>
-                  <td><strong>{order.orderNumber}</strong></td>
+                  <td>
+                    <strong>{order.orderNumber}</strong>
+                    {order.isDemo && <small className={styles.demoBadge}>DEMO · simulated payment</small>}
+                  </td>
                   <td>{order.customerName || 'Customer'}</td>
                   <td>{dateLabel(order.createdAt, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</td>
                   <td>{order.fulfillment === 'pickup' ? 'Pickup' : 'Delivery'}</td>
@@ -550,7 +555,7 @@ function AdminDashboard({ user }) {
       setError('The yearly revenue goal could not be saved in this browser.')
     }
   }
-  const newOrders = orders.filter((order) => order.status === 'received')
+  const newOrders = orders.filter((order) => !order.isDemo && order.status === 'received')
   const showAnalytics = section === 'Overview' || section === 'Analytics'
   const moduleSection = section === 'Orders' || section === 'Payments'
     ? section

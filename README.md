@@ -71,4 +71,6 @@ Customers can view their own itemized order details and submit cancellation requ
 
 Build and start the Node server with `npm start`. Keep the account database on persistent storage, use HTTPS at the deployment edge, and provide the environment variables required for the admin account and any enabled payment or delivery services.
 
+For a presentation deployment on Render, set `SEED_DEMO_DATA=true` in the service's **Environment** settings. On the first startup, this creates 10 synthetic customer accounts, each with 5–10 randomly varied future pickup orders and both simulated paid and unpaid statuses. The accounts are deactivated (no customer login), the Orders/Payments and Accounts pages label them as demo data, and they are excluded from business totals and order-management actions. Demo paid statuses are not real transactions. The seed runs once per database, so use a Render persistent disk if you want the records and real customer data to survive restarts and deployments. The default is disabled.
+
 For Maya sandbox Hosted Checkout, copy `.env.example` to `.env`, configure the sandbox keys and `APP_BASE_URL`, and deploy over HTTPS. See [MAYA-INTEGRATION-GUIDE.md](MAYA-INTEGRATION-GUIDE.md) for routes, webhook setup, testing, and security requirements. GitHub Pages cannot process Maya securely because it cannot run the server or store shared payment state.

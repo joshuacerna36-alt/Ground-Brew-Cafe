@@ -1,6 +1,6 @@
 import { createServer as createHttpServer } from 'node:http'
 import { createReadStream, existsSync, mkdirSync, statSync } from 'node:fs'
-import { createHash, randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomInt, randomUUID, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto'
 import { promisify } from 'node:util'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -181,6 +181,13 @@ database.exec(`
   );
 `)
 
+database.exec(`
+  CREATE TABLE IF NOT EXISTS app_seed_markers (
+    seed_key TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL
+  )
+`)
+
 const userColumns = database.prepare('PRAGMA table_info(users)').all()
 if (!userColumns.some((column) => column.name === 'role')) {
   database.exec("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'customer'")
@@ -193,6 +200,13 @@ if (!userColumns.some((column) => column.name === 'account_status')) {
 }
 if (!userColumns.some((column) => column.name === 'profile_image')) {
   database.exec('ALTER TABLE users ADD COLUMN profile_image TEXT')
+}
+if (!userColumns.some((column) => column.name === 'is_demo')) {
+  database.exec('ALTER TABLE users ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0')
+}
+const orderColumns = database.prepare('PRAGMA table_info(orders)').all()
+if (!orderColumns.some((column) => column.name === 'is_demo')) {
+  database.exec('ALTER TABLE orders ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0')
 }
 database.exec("UPDATE users SET email_verified = 1 WHERE email_verified = 0")
 database.exec('DROP TABLE IF EXISTS email_verifications')
@@ -229,7 +243,7 @@ const statements = {
   updateOrderRequest: database.prepare('UPDATE order_requests SET status = ?, staff_note = ?, updated_at = ? WHERE id = ?'),
   completeOpenRefundRequests: database.prepare("UPDATE order_requests SET status = 'completed', updated_at = ? WHERE order_id = ? AND type = 'refund' AND status IN ('pending', 'approved')"),
   updateOrder: database.prepare('UPDATE orders SET status = ?, payment_status = ?, updated_at = ? WHERE id = ?'),
-  listUsers: database.prepare("SELECT id, display_name, email, role, account_status, created_at, CASE WHEN length(password_hash) > 0 AND length(password_salt) > 0 THEN 1 ELSE 0 END AS password_protected FROM users WHERE account_status != 'deleted' ORDER BY created_at DESC LIMIT 500"),
+  listUsers: database.prepare("SELECT id, display_name, email, role, account_status, created_at, is_demo, CASE WHEN length(password_hash) > 0 AND length(password_salt) > 0 THEN 1 ELSE 0 END AS password_protected FROM users WHERE account_status != 'deleted' ORDER BY created_at DESC LIMIT 500"),
   updateUserAccess: database.prepare("UPDATE users SET role = ?, account_status = ? WHERE id = ? AND account_status != 'deleted'"),
   countActiveAdmins: database.prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND account_status = 'active'"),
   deleteUserQuotes: database.prepare('DELETE FROM delivery_quotes WHERE customer_id = ?'),
@@ -541,6 +555,172 @@ async function bootstrapAdmin() {
   console.log(`Initial administrator account created for ${email}.`)
 }
 
+function demoScheduledAt(now) {
+  const day = new Date(now + randomInt(1, 15) * 24 * 60 * 60 * 1000)
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+    timeZone: storeTimeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(day)
+    .filter((part) => part.type !== 'literal')
+    .map(({ type, value }) => [type, value]))
+  const hour = String(randomInt(9, 21)).padStart(2, '0')
+  const minute = randomInt(0, 2) ? '30' : '00'
+  return `${parts.year}-${parts.month}-${parts.day}T${hour}:${minute}:00+08:00`
+}
+
+async function seedDemoData() {
+  if (process.env.SEED_DEMO_DATA !== 'true') return
+
+  const seedKey = 'staff_demo_accounts_orders_v2'
+  const findSeed = database.prepare('SELECT seed_key FROM app_seed_markers WHERE seed_key = ?')
+  if (findSeed.get(seedKey)) return
+
+  const now = Date.now()
+  const batchId = randomBytes(3).toString('hex').toUpperCase()
+  const productIds = [103, 104, 105, 106, 107, 108, 113, 114, 115, 116, 117, 203, 204, 205, 206, 207, 208, 301, 302, 303, 304]
+  const findDemoAccounts = database.prepare(`
+    SELECT id, display_name, email, created_at FROM users
+    WHERE is_demo = 1 AND role = 'customer' AND email LIKE 'demo-customer-%@example.invalid'
+    ORDER BY created_at, email LIMIT 10
+  `)
+  const existingAccounts = findDemoAccounts.all()
+  const usedAccountNumbers = new Set(existingAccounts
+    .map((account) => /^Demo Customer (\d{2})$/.exec(account.display_name)?.[1])
+    .filter(Boolean))
+  const missingAccountNumbers = Array.from({ length: 10 }, (_, index) => String(index + 1).padStart(2, '0'))
+    .filter((accountNumber) => !usedAccountNumbers.has(accountNumber))
+  const newAccounts = await Promise.all(missingAccountNumbers.map(async (accountNumber) => {
+    const passwordSalt = randomBytes(16)
+    const unusablePassword = randomBytes(32).toString('base64url')
+    const passwordHash = await scrypt(unusablePassword, passwordSalt, 64)
+    return {
+      name: `Demo Customer ${accountNumber}`,
+      email: `demo-customer-${accountNumber}-${batchId.toLowerCase()}@example.invalid`,
+      passwordHash: passwordHash.toString('base64url'),
+      passwordSalt: passwordSalt.toString('base64url')
+    }
+  }))
+
+  database.exec('BEGIN IMMEDIATE')
+  try {
+    if (findSeed.get(seedKey)) {
+      database.exec('COMMIT')
+      return
+    }
+
+    const insertUser = database.prepare(`
+      INSERT INTO users (
+        id, display_name, email, password_hash, password_salt, role, account_status, created_at, is_demo
+      ) VALUES (?, ?, ?, ?, ?, 'customer', 'deactivated', ?, 1)
+    `)
+    const insertOrder = database.prepare(`
+      INSERT INTO orders (
+        id, order_number, customer_id, items_json, fulfillment, scheduled_at, contact_phone,
+        delivery_address, delivery_distance_meters, subtotal_cents, delivery_fee_cents,
+        total_cents, payment_method, payment_status, status, created_at, updated_at, is_demo
+      ) VALUES (?, ?, ?, ?, 'pickup', ?, '00000000000', NULL, NULL, ?, 0, ?, 'cash', ?, ?, ?, ?, 1)
+    `)
+
+    const accounts = findDemoAccounts.all()
+    const accountNumbers = new Set(accounts
+      .map((account) => /^Demo Customer (\d{2})$/.exec(account.display_name)?.[1])
+      .filter(Boolean))
+    for (const account of newAccounts) {
+      if (accounts.length >= 10) break
+      const accountNumber = /^Demo Customer (\d{2})$/.exec(account.name)?.[1]
+      if (accountNumbers.has(accountNumber)) continue
+      insertUser.run(
+        randomUUID(),
+        account.name,
+        account.email,
+        account.passwordHash,
+        account.passwordSalt,
+        now,
+      )
+      accountNumbers.add(accountNumber)
+    }
+
+    for (const account of findDemoAccounts.all()) {
+      const existingOrders = database.prepare(`
+        SELECT id, payment_status FROM orders WHERE customer_id = ? AND is_demo = 1
+        ORDER BY created_at, id
+      `).all(account.id)
+      if (existingOrders.length > 10) {
+        throw new Error(`Demo account ${account.display_name} has more than 10 demo orders.`)
+      }
+
+      const targetCount = Math.max(existingOrders.length, randomInt(5, 11))
+      let hasPaid = existingOrders.some((order) => order.payment_status === 'paid')
+      let hasUnpaid = existingOrders.some((order) => order.payment_status === 'unpaid')
+      if (existingOrders.length === targetCount) {
+        const updatePaymentStatus = database.prepare('UPDATE orders SET payment_status = ? WHERE id = ? AND is_demo = 1')
+        let forcedPaidOrderId = null
+        if (!hasPaid) {
+          updatePaymentStatus.run('paid', existingOrders[0].id)
+          hasPaid = true
+          forcedPaidOrderId = existingOrders[0].id
+        }
+        if (!hasUnpaid) {
+          const candidate = existingOrders.find((order) => order.id !== forcedPaidOrderId)
+          if (!candidate) throw new Error(`Demo account ${account.display_name} needs both paid and unpaid orders.`)
+          updatePaymentStatus.run('unpaid', candidate.id)
+          hasUnpaid = true
+        }
+      }
+
+      for (let sequence = existingOrders.length + 1; sequence <= targetCount; sequence += 1) {
+        const productId = productIds[randomInt(0, productIds.length)]
+        const product = orderCatalog.get(productId)
+        if (!product) throw new Error(`Demo seed catalog item ${productId} does not exist.`)
+
+        const quantity = randomInt(1, 4)
+        const lineTotalCents = product.priceCents * quantity
+        let paymentStatus
+        if (!hasPaid) {
+          paymentStatus = 'paid'
+          hasPaid = true
+        } else if (!hasUnpaid) {
+          paymentStatus = 'unpaid'
+          hasUnpaid = true
+        } else {
+          paymentStatus = randomInt(0, 2) ? 'paid' : 'unpaid'
+        }
+
+        const createdAt = now - randomInt(1, 15) * 60 * 60 * 1000
+        const orderId = randomUUID()
+        insertOrder.run(
+          orderId,
+          `DEMO-${account.id.slice(0, 8).toUpperCase()}-${String(sequence).padStart(2, '0')}`,
+          account.id,
+          JSON.stringify([{
+            id: productId,
+            name: product.name,
+            quantity,
+            unitPriceCents: product.priceCents,
+            lineTotalCents
+          }]),
+          demoScheduledAt(now),
+          lineTotalCents,
+          lineTotalCents,
+          paymentStatus,
+          randomInt(0, 2) ? 'received' : 'confirmed',
+          createdAt,
+          createdAt
+        )
+      }
+    }
+
+    database.prepare('INSERT INTO app_seed_markers (seed_key, created_at) VALUES (?, ?)').run(seedKey, now)
+    database.exec('COMMIT')
+    console.log('Created or updated 10 staff-only demo customer accounts with 5–10 scheduled orders each.')
+  } catch (error) {
+    database.exec('ROLLBACK')
+    throw error
+  }
+}
+
 function getApplicationConfig() {
   const cafeAddress = (process.env.CAFE_ADDRESS || '').trim()
   const mapsApiKey = (process.env.GOOGLE_MAPS_API_KEY || '').trim()
@@ -659,6 +839,7 @@ function serializeOrder(row) {
     paymentMethod: row.payment_method,
     paymentStatus: row.payment_status,
     status: row.status,
+    isDemo: Boolean(row.is_demo),
     requests: statements.findOrderRequests.all(row.id).map((request) => ({
       id: request.id,
       type: request.type,
@@ -1458,6 +1639,7 @@ function serveStatic(request, response) {
 
 async function start() {
   await bootstrapAdmin()
+  await seedDemoData()
   const vite = production ? null : await (await import('vite')).createServer({
     appType: 'spa',
     server: { middlewareMode: true }
