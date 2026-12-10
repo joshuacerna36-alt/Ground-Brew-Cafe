@@ -137,6 +137,11 @@ const formatPHP = (cents) => new Intl.NumberFormat('en-PH', {
   style: 'currency',
   currency: 'PHP'
 }).format(cents / 100)
+const paymentStatusLabel = (status) => ({
+  paid: 'Paid',
+  unpaid: 'Unpaid',
+  refunded: 'Refunded'
+}[String(status || '').toLowerCase()] || status)
 const socialLinks = [
   { label: 'LinkedIn', href: 'https://www.linkedin.com/in/joshua-cerna-446a15403' },
   { label: 'TikTok', href: 'https://www.tiktok.com/@ft.yandool' },
@@ -271,6 +276,7 @@ const HeroSection = ({ customerDashboard = false }) => {
   const [customerOrders, setCustomerOrders] = useState([])
   const [customerOrdersError, setCustomerOrdersError] = useState('')
   const [customerOrdersBusy, setCustomerOrdersBusy] = useState(false)
+  const [customerOrderPaymentBusyId, setCustomerOrderPaymentBusyId] = useState(null)
   const [authUser, setAuthUser] = useState(null)
   const [showAuth, setShowAuth] = useState(false)
   const [authMode, setAuthMode] = useState('login')
@@ -494,6 +500,11 @@ const HeroSection = ({ customerDashboard = false }) => {
       })
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || 'Could not place your order.')
+      if (paymentMethod === 'maya' && result.mayaCheckout?.redirectUrl) {
+        setCheckoutBusy(true)
+        window.location.assign(result.mayaCheckout.redirectUrl)
+        return
+      }
       setPlacedOrder(result.order)
       setCart([])
       setFulfillment('pickup')
@@ -511,6 +522,25 @@ const HeroSection = ({ customerDashboard = false }) => {
       setCheckoutBusy(false)
     }
 
+  }
+
+  const retryCustomerOrderPayment = async (order) => {
+    setCustomerOrdersError('')
+    setCustomerOrderPaymentBusyId(order.id)
+    try {
+      const response = await apiFetch(`/api/orders/${encodeURIComponent(order.id)}/maya/checkout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error || 'Could not retry Maya checkout.')
+      if (!result.mayaCheckout?.redirectUrl) throw new Error('Maya did not return a checkout URL. Please try again.')
+      window.location.assign(result.mayaCheckout.redirectUrl)
+    } catch (error) {
+      setCustomerOrdersError(error.message || 'Could not retry Maya checkout.')
+    } finally {
+      setCustomerOrderPaymentBusyId(null)
+    }
   }
 
   const completeAuth = (user) => {
@@ -1237,14 +1267,28 @@ const HeroSection = ({ customerDashboard = false }) => {
                           timeZone: manilaTimeZone
                         }).format(new Date(order.scheduledAt))}</p>
                       </div>
-                      <strong>{order.status.replaceAll('_', ' ')}</strong>
+                      <strong>{paymentStatusLabel(order.paymentStatus)}</strong>
                     </div>
                     <ul>
                       {order.items.map((item) => (
                         <li key={item.id}>{item.quantity} × {item.name} <span>{formatPHP(item.lineTotalCents)}</span></li>
                       ))}
                     </ul>
-                    <p className={styles.orderHistoryTotal}>Total: {formatPHP(order.totalCents)} · Payment: {order.paymentMethod === 'gcash' ? 'GCash online transfer' : 'Cash'} ({order.paymentStatus})</p>
+                    <p className={styles.orderHistoryTotal}>
+                      Total: {formatPHP(order.totalCents)} · Payment: {order.paymentMethod === 'maya' ? 'Maya' : order.paymentMethod === 'gcash' ? 'GCash online transfer' : 'Cash'} · {paymentStatusLabel(order.paymentStatus)}
+                    </p>
+                    {order.paymentMethod === 'maya'
+                      && order.paymentStatus === 'unpaid'
+                      && !['cancelled', 'completed'].includes(order.status) && (
+                        <button
+                          type="button"
+                          className={styles.orderHistoryPayButton}
+                          onClick={() => retryCustomerOrderPayment(order)}
+                          disabled={customerOrderPaymentBusyId !== null}
+                        >
+                          {customerOrderPaymentBusyId === order.id ? 'Preparing payment…' : 'Pay with Maya'}
+                        </button>
+                      )}
                   </article>
                 ))}
               </div>

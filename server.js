@@ -25,8 +25,12 @@ const authLimits = new Map()
 const businessLimits = new Map()
 const orderStatuses = ['received', 'confirmed', 'preparing', 'ready', 'out_for_delivery', 'completed', 'cancelled']
 const paymentStatuses = ['unpaid', 'paid', 'refunded']
-const orderMethods = new Set(['cash'])
+const orderMethods = new Set(['cash', 'maya'])
 const storeTimeZone = 'Asia/Manila'
+const mayaPublicKey = (process.env.MAYA_PUBLIC_KEY || '').trim()
+const mayaSecretKey = (process.env.MAYA_SECRET_KEY || '').trim()
+const mayaBaseUrl = (process.env.MAYA_BASE_URL || 'https://pg-sandbox.paymaya.com').trim().replace(/\/$/, '')
+const appBaseUrl = (process.env.APP_BASE_URL || '').trim().replace(/\/$/, '')
 const deliveryBasePhp = parseRate(process.env.DELIVERY_BASE_PHP, 100)
 const deliveryIncludedKm = parseRate(process.env.DELIVERY_INCLUDED_KM, 5)
 const deliveryPerKmPhp = parseRate(process.env.DELIVERY_PER_KM_PHP, 100)
@@ -96,6 +100,69 @@ database.exec(`
     used_at INTEGER
   );
   CREATE INDEX IF NOT EXISTS delivery_quotes_customer_expiry ON delivery_quotes(customer_id, expires_at);
+`)
+
+const ordersTable = database.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'orders'").get()
+if (ordersTable && !String(ordersTable.sql).includes("'maya'")) {
+  database.exec(`
+    PRAGMA foreign_keys = OFF;
+    BEGIN IMMEDIATE;
+    ALTER TABLE orders RENAME TO orders_legacy;
+    CREATE TABLE orders (
+      id TEXT PRIMARY KEY,
+      order_number TEXT NOT NULL UNIQUE,
+      customer_id TEXT NOT NULL REFERENCES users(id),
+      items_json TEXT NOT NULL,
+      fulfillment TEXT NOT NULL CHECK(fulfillment IN ('pickup', 'delivery')),
+      scheduled_at TEXT NOT NULL,
+      contact_phone TEXT NOT NULL,
+      delivery_address TEXT,
+      delivery_distance_meters INTEGER,
+      subtotal_cents INTEGER NOT NULL,
+      delivery_fee_cents INTEGER NOT NULL,
+      total_cents INTEGER NOT NULL,
+      payment_method TEXT NOT NULL CHECK(payment_method IN ('cash', 'gcash', 'maya')),
+      payment_status TEXT NOT NULL DEFAULT 'unpaid' CHECK(payment_status IN ('unpaid', 'paid', 'refunded')),
+      status TEXT NOT NULL DEFAULT 'received' CHECK(status IN ('received', 'confirmed', 'preparing', 'ready', 'out_for_delivery', 'completed', 'cancelled')),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    INSERT INTO orders SELECT * FROM orders_legacy;
+    DROP TABLE orders_legacy;
+    COMMIT;
+    PRAGMA foreign_keys = ON;
+  `)
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS orders_customer_created ON orders(customer_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS orders_status_created ON orders(status, created_at DESC);
+  `)
+}
+
+database.exec(`
+  CREATE TABLE IF NOT EXISTS maya_payments (
+    id TEXT PRIMARY KEY,
+    order_id TEXT NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
+    maya_checkout_id TEXT,
+    payment_id TEXT UNIQUE,
+    request_reference_number TEXT NOT NULL UNIQUE,
+    payment_amount_cents INTEGER NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'PHP',
+    payment_method TEXT NOT NULL DEFAULT 'maya',
+    payment_status TEXT NOT NULL CHECK(payment_status IN ('PENDING', 'PAID', 'FAILED', 'CANCELLED', 'EXPIRED')),
+    transaction_date TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS maya_payments_checkout ON maya_payments(maya_checkout_id);
+  CREATE INDEX IF NOT EXISTS maya_payments_payment ON maya_payments(payment_id);
+  CREATE TABLE IF NOT EXISTS maya_payment_events (
+    id TEXT PRIMARY KEY,
+    payment_id TEXT,
+    order_id TEXT,
+    event_type TEXT,
+    payload_hash TEXT NOT NULL UNIQUE,
+    processed_at INTEGER NOT NULL
+  );
 `)
 
 const userColumns = database.prepare('PRAGMA table_info(users)').all()
@@ -459,8 +526,13 @@ function getApplicationConfig() {
       perKmCents: Math.round(deliveryPerKmPhp * 100),
       setupMessage: 'Delivery quotes are not available yet. Please contact the café or choose pickup.'
     },
-    paymentMethods: [{ id: 'cash', label: 'Cash on pickup/delivery' }],
-    onlinePaymentMessage: 'GCash online payment is unavailable until a merchant gateway can verify the exact order amount.',
+    paymentMethods: [
+      { id: 'cash', label: 'Cash on pickup/delivery' },
+      ...(mayaPublicKey && mayaSecretKey ? [{ id: 'maya', label: 'Pay with Maya (Sandbox)' }] : [])
+    ],
+    onlinePaymentMessage: mayaPublicKey && mayaSecretKey
+      ? 'Maya Checkout is enabled for sandbox testing only.'
+      : 'Maya sandbox keys are not configured for exact order amount verification.',
     paypalEnabled: false
   }
 }
@@ -565,6 +637,206 @@ function serializeOrder(row) {
   }
 }
 
+function mayaBasicAuth(key) {
+  return `Basic ${Buffer.from(`${key}:`).toString('base64')}`
+}
+
+function getPublicAppBaseUrl(request) {
+  if (appBaseUrl) return appBaseUrl
+  const forwardedProto = (request.headers['x-forwarded-proto'] || '').split(',')[0].trim()
+  const proto = forwardedProto || (production ? 'https' : 'http')
+  return `${proto}://${request.headers.host}`
+}
+
+function mayaAmount(valueCents) {
+  return {
+    value: (valueCents / 100).toFixed(2),
+    currency: 'PHP',
+    details: {
+      subtotal: (valueCents / 100).toFixed(2),
+      shippingFee: '0.00',
+      tax: '0.00',
+      discount: '0.00',
+      serviceCharge: '0.00'
+    }
+  }
+}
+
+async function createMayaCheckout(request, order, customer) {
+  if (!mayaPublicKey || !mayaSecretKey) {
+    throw Object.assign(new Error('Maya sandbox is not configured on the server.'), { status: 503 })
+  }
+  if (!/^https:/.test(mayaBaseUrl) && mayaBaseUrl !== 'http://localhost') {
+    throw Object.assign(new Error('Maya sandbox base URL must use HTTPS.'), { status: 500 })
+  }
+
+  const requestReferenceNumber = `GB-${order.orderNumber}-${randomBytes(4).toString('hex').toUpperCase()}`
+  const baseUrl = getPublicAppBaseUrl(request)
+  const paymentRow = database.prepare('SELECT * FROM maya_payments WHERE order_id = ?').get(order.id)
+  if (order.paymentStatus === 'paid' || paymentRow?.payment_status === 'PAID') {
+    throw Object.assign(new Error('This order has already been paid.'), { status: 409 })
+  }
+
+  const payload = {
+    totalAmount: mayaAmount(order.totalCents),
+    buyer: customer ? {
+      firstName: customer.name?.trim().slice(0, 50) || 'Customer',
+      contact: { phone: order.contactPhone }
+    } : undefined,
+    items: order.items.map((item) => ({
+      name: item.name,
+      quantity: String(item.quantity),
+      code: String(item.id),
+      amount: {
+        value: (item.unitPriceCents / 100).toFixed(2),
+        currency: 'PHP',
+        details: {
+          subtotal: (item.lineTotalCents / 100).toFixed(2),
+          discount: '0.00'
+        }
+      },
+      totalAmount: {
+        value: (item.lineTotalCents / 100).toFixed(2),
+        currency: 'PHP',
+        details: {
+          subtotal: (item.lineTotalCents / 100).toFixed(2),
+          discount: '0.00'
+        }
+      }
+    })),
+    requestReferenceNumber,
+    redirectUrl: {
+      success: `${baseUrl}/maya/success?orderId=${encodeURIComponent(order.id)}`,
+      failure: `${baseUrl}/maya/failure?orderId=${encodeURIComponent(order.id)}`,
+      cancel: `${baseUrl}/maya/cancel?orderId=${encodeURIComponent(order.id)}`
+    }
+  }
+
+  let mayaResponse
+  try {
+    mayaResponse = await fetch(`${mayaBaseUrl}/checkout/v1/checkouts`, {
+      method: 'POST',
+      headers: {
+        Authorization: mayaBasicAuth(mayaPublicKey),
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15000)
+    })
+  } catch (error) {
+    console.error('Maya checkout request failed:', error.message)
+    throw Object.assign(new Error('Could not contact Maya. Please try again.'), { status: 502 })
+  }
+
+  const result = await mayaResponse.json().catch(() => null)
+  if (!mayaResponse.ok) {
+    console.error(`Maya checkout returned HTTP ${mayaResponse.status}.`)
+    throw Object.assign(new Error(result?.message || 'Maya could not create the sandbox checkout.'), { status: 502 })
+  }
+  const checkoutId = result?.checkoutId
+  const redirectUrl = result?.redirectUrl
+  if (!checkoutId || typeof redirectUrl !== 'string') {
+    throw Object.assign(new Error('Maya returned an incomplete checkout session.'), { status: 502 })
+  }
+
+  const now = Date.now()
+  database.prepare(`
+    INSERT INTO maya_payments (
+      id, order_id, maya_checkout_id, payment_id, request_reference_number,
+      payment_amount_cents, currency, payment_method, payment_status, created_at, updated_at
+    ) VALUES (?, ?, ?, NULL, ?, ?, 'PHP', 'maya', 'PENDING', ?, ?)
+    ON CONFLICT(order_id) DO UPDATE SET
+      maya_checkout_id = excluded.maya_checkout_id,
+      payment_id = NULL,
+      request_reference_number = excluded.request_reference_number,
+      payment_amount_cents = excluded.payment_amount_cents,
+      currency = excluded.currency,
+      payment_method = excluded.payment_method,
+      payment_status = 'PENDING',
+      transaction_date = NULL,
+      updated_at = excluded.updated_at
+  `).run(randomUUID(), order.id, checkoutId, requestReferenceNumber, order.totalCents, now, now)
+  return { maya_checkout_id: checkoutId, request_reference_number: requestReferenceNumber, redirectUrl }
+}
+
+function mayaStatusToInternal(value) {
+  const status = String(value || '').trim().toUpperCase()
+  if (['SUCCESS', 'SUCCEEDED', 'PAID', 'PAYMENT_SUCCESS', 'PAYMENT_SUCCEEDED'].includes(status)) return 'PAID'
+  if (['FAILED', 'PAYMENT_FAILED', 'FAILURE', 'DECLINED'].includes(status)) return 'FAILED'
+  if (['CANCELLED', 'CANCELED', 'PAYMENT_CANCELLED', 'PAYMENT_CANCELED'].includes(status)) return 'CANCELLED'
+  if (['EXPIRED', 'PAYMENT_EXPIRED'].includes(status)) return 'EXPIRED'
+  return 'PENDING'
+}
+
+async function verifyMayaPayment(orderRow, paymentRow, source) {
+  if (!paymentRow.payment_id) {
+    throw Object.assign(new Error('Maya has not issued a payment ID for this checkout yet.'), { status: 409 })
+  }
+  let mayaResponse
+  try {
+    mayaResponse = await fetch(`${mayaBaseUrl}/payments/v1/payments/${encodeURIComponent(paymentRow.payment_id)}`, {
+      method: 'GET',
+      headers: {
+        Authorization: mayaBasicAuth(mayaSecretKey),
+        Accept: 'application/json'
+      },
+      signal: AbortSignal.timeout(15000)
+    })
+  } catch (error) {
+    console.error(`Maya payment verification failed (${source}):`, error.message)
+    throw Object.assign(new Error('Could not verify the Maya payment.'), { status: 502 })
+  }
+  const result = await mayaResponse.json().catch(() => null)
+  if (!mayaResponse.ok) {
+    console.error(`Maya payment retrieval returned HTTP ${mayaResponse.status}.`)
+    throw Object.assign(new Error('Maya could not verify this payment ID.'), { status: 502 })
+  }
+
+  const returnedId = result?.id || result?.paymentId || result?.payment?.id
+  if (!returnedId || String(returnedId) !== String(paymentRow.payment_id)) {
+    throw Object.assign(new Error('The returned Maya payment ID does not match the recorded payment.'), { status: 409 })
+  }
+  const returnedReference = result?.requestReferenceNumber
+    || result?.requestReference
+    || result?.paymentRequestReference
+    || result?.payment?.requestReferenceNumber
+  if (returnedReference && String(returnedReference) !== String(paymentRow.request_reference_number)) {
+    throw Object.assign(new Error('The Maya transaction does not match this order reference.'), { status: 409 })
+  }
+
+  const amountNode = result?.amount || result?.totalAmount || result?.paymentAmount
+  const rawAmount = typeof amountNode === 'object' ? amountNode?.value : amountNode
+  const numericAmount = Number(rawAmount)
+  const currency = typeof amountNode === 'object'
+    ? (amountNode.currency || result?.currency || 'PHP')
+    : (result?.currency || 'PHP')
+  const amountCents = Number.isFinite(numericAmount) ? Math.round(numericAmount * 100) : NaN
+  if (!Number.isSafeInteger(amountCents) || amountCents !== paymentRow.payment_amount_cents) {
+    throw Object.assign(new Error('The Maya transaction amount does not match this order.'), { status: 409 })
+  }
+  if (String(currency).toUpperCase() !== 'PHP') {
+    throw Object.assign(new Error('The Maya transaction currency is not PHP.'), { status: 409 })
+  }
+
+  const rawStatus = result?.status || result?.paymentStatus || result?.payment?.status
+  const status = mayaStatusToInternal(rawStatus)
+  const transactionDate = result?.transactionDate || result?.paidAt || result?.createdAt || null
+  const now = Date.now()
+  database.prepare(`
+    UPDATE maya_payments
+    SET payment_status = ?, transaction_date = ?, updated_at = ?
+    WHERE id = ?
+  `).run(status, transactionDate ? String(transactionDate) : null, now, paymentRow.id)
+  if (status === 'PAID') {
+    database.prepare('UPDATE orders SET payment_status = ?, updated_at = ? WHERE id = ?').run('paid', now, orderRow.id)
+  }
+  if (['FAILED', 'CANCELLED', 'EXPIRED'].includes(status)) {
+    database.prepare('UPDATE orders SET updated_at = ? WHERE id = ?').run(now, orderRow.id)
+  }
+  return { status, paymentId: returnedId }
+}
+
 function requireUser(request, response) {
   const user = getSignedInUser(request)
   if (!user) sendJson(response, 401, { error: 'Please sign in to continue.' })
@@ -637,9 +909,6 @@ async function handleOrders(request, response, pathname) {
       throw Object.assign(new Error('Enter a complete delivery address (8–500 characters).'), { status: 400 })
     }
     const paymentMethod = body.paymentMethod
-    if (paymentMethod === 'gcash') {
-      throw Object.assign(new Error('Online GCash is unavailable until a merchant gateway can verify the exact order amount.'), { status: 400 })
-    }
     if (!orderMethods.has(paymentMethod)) {
       throw Object.assign(new Error('That payment method is not available. Refresh checkout and choose an available option.'), { status: 400 })
     }
@@ -721,7 +990,105 @@ async function handleOrders(request, response, pathname) {
       database.exec('ROLLBACK')
       throw error
     }
+    if (paymentMethod === 'maya') {
+      const mayaCheckout = await createMayaCheckout(request, order, user)
+      return sendJson(response, 201, { order, mayaCheckout })
+    }
     return sendJson(response, 201, { order })
+  }
+
+  const mayaRetryMatch = /^\/api\/orders\/([0-9a-f-]+)\/maya\/checkout$/.exec(pathname)
+  if (mayaRetryMatch && request.method === 'POST') {
+    if (!isSameOrigin(request)) return sendJson(response, 403, { error: 'Cross-origin payment requests are not allowed.' })
+    const user = requireUser(request, response)
+    if (!user) return
+    const orderRow = database.prepare('SELECT * FROM orders WHERE id = ?').get(mayaRetryMatch[1])
+    if (!orderRow) return sendJson(response, 404, { error: 'Order not found.' })
+    if (orderRow.customer_id !== user.id) return sendJson(response, 403, { error: 'You do not have permission to access this order.' })
+    if (orderRow.payment_method !== 'maya') return sendJson(response, 400, { error: 'This order is not configured for Maya.' })
+    const order = serializeOrder(orderRow)
+    const mayaCheckout = await createMayaCheckout(request, order, user)
+    return sendJson(response, 200, { order, mayaCheckout })
+  }
+
+  const mayaStatusMatch = /^\/api\/orders\/([0-9a-f-]+)\/maya\/status$/.exec(pathname)
+  if (mayaStatusMatch && request.method === 'GET') {
+    const user = requireUser(request, response)
+    if (!user) return
+    const orderRow = database.prepare('SELECT * FROM orders WHERE id = ?').get(mayaStatusMatch[1])
+    if (!orderRow) return sendJson(response, 404, { error: 'Order not found.' })
+    if (orderRow.customer_id !== user.id && !['staff', 'admin'].includes(user.role)) {
+      return sendJson(response, 403, { error: 'You do not have permission to access this payment.' })
+    }
+    const payment = database.prepare('SELECT * FROM maya_payments WHERE order_id = ?').get(orderRow.id)
+    if (!payment) return sendJson(response, 404, { error: 'Maya payment record not found.' })
+    const url = new URL(request.url, 'http://localhost')
+    const successPaymentId = url.searchParams.get('paymentId')
+    const currentPayment = successPaymentId && !payment.payment_id
+      ? (() => {
+          database.prepare('UPDATE maya_payments SET payment_id = ?, updated_at = ? WHERE id = ?')
+            .run(successPaymentId, Date.now(), payment.id)
+          return database.prepare('SELECT * FROM maya_payments WHERE id = ?').get(payment.id)
+        })()
+      : payment
+    if (currentPayment.payment_id) {
+      await verifyMayaPayment(orderRow, currentPayment, 'STATUS')
+    }
+    const updated = database.prepare('SELECT * FROM maya_payments WHERE order_id = ?').get(orderRow.id)
+    return sendJson(response, 200, {
+      orderId: orderRow.id,
+      orderReference: orderRow.order_number,
+      requestReferenceNumber: updated.request_reference_number,
+      mayaCheckoutId: updated.maya_checkout_id,
+      paymentId: updated.payment_id,
+      amountCents: updated.payment_amount_cents,
+      currency: updated.currency,
+      paymentStatus: updated.payment_status
+    })
+  }
+
+  if (pathname === '/api/payments/maya/webhook' && request.method === 'POST') {
+    if (!request.headers['content-type']?.toLowerCase().startsWith('application/json')) {
+      return sendJson(response, 415, { error: 'Webhook requests must be submitted as JSON.' })
+    }
+    const rawBody = await readJsonBody(request, 64 * 1024)
+    const payloadHash = createHash('sha256').update(JSON.stringify(rawBody)).digest('hex')
+    const existingEvent = database.prepare('SELECT id FROM maya_payment_events WHERE payload_hash = ?').get(payloadHash)
+    if (existingEvent) return sendJson(response, 200, { received: true, duplicate: true })
+
+    const paymentId = rawBody.paymentId || rawBody.payment?.id || rawBody.id || rawBody.payment?.paymentId || null
+    const checkoutId = rawBody.checkoutId || rawBody.checkout?.id || rawBody.checkoutId
+    const requestReference = rawBody.requestReferenceNumber || rawBody.requestReference || rawBody.checkout?.requestReferenceNumber || rawBody.orderReference
+    let payment = null
+    if (paymentId) payment = database.prepare('SELECT * FROM maya_payments WHERE payment_id = ?').get(paymentId)
+    if (!payment && checkoutId) payment = database.prepare('SELECT * FROM maya_payments WHERE maya_checkout_id = ?').get(checkoutId)
+    if (!payment && requestReference) payment = database.prepare('SELECT * FROM maya_payments WHERE request_reference_number = ?').get(requestReference)
+
+    if (!payment) {
+      database.prepare(`
+        INSERT INTO maya_payment_events (id, payment_id, order_id, event_type, payload_hash, processed_at)
+        VALUES (?, ?, NULL, ?, ?, ?)
+      `).run(randomUUID(), paymentId, String(rawBody.status || rawBody.event || 'UNKNOWN'), payloadHash, Date.now())
+      return sendJson(response, 200, { received: true })
+    }
+
+    const orderRow = database.prepare('SELECT * FROM orders WHERE id = ?').get(payment.order_id)
+    if (!orderRow) return sendJson(response, 200, { received: true })
+    if (paymentId && !payment.payment_id) {
+      database.prepare('UPDATE maya_payments SET payment_id = ?, updated_at = ? WHERE id = ?')
+        .run(paymentId, Date.now(), payment.id)
+      payment = database.prepare('SELECT * FROM maya_payments WHERE id = ?').get(payment.id)
+    }
+    try {
+      await verifyMayaPayment(orderRow, payment, rawBody.status || rawBody.event || 'WEBHOOK')
+    } catch (error) {
+      console.error(`Maya webhook verification could not be completed: ${error.message}`)
+    }
+    database.prepare(`
+      INSERT OR IGNORE INTO maya_payment_events (id, payment_id, order_id, event_type, payload_hash, processed_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(randomUUID(), paymentId || payment.payment_id, orderRow.id, String(rawBody.status || rawBody.event || 'WEBHOOK'), payloadHash, Date.now())
+    return sendJson(response, 200, { received: true })
   }
 
   if (pathname === '/api/staff/orders' && request.method === 'GET') {

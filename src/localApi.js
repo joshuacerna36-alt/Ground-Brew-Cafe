@@ -474,6 +474,9 @@ function placeOrder(user, body) {
   if (body.paymentMethod === 'gcash') {
     throw fail(400, 'Online GCash is unavailable until a merchant gateway can verify the exact order amount.')
   }
+  if (body.paymentMethod === 'maya') {
+    throw fail(503, 'Maya checkout requires the server-backed site. Static demo mode cannot process payments.')
+  }
   if (body.paymentMethod !== 'cash') {
     throw fail(400, 'That payment method is not available. Refresh checkout and choose an available option.')
   }
