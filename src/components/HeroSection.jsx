@@ -153,70 +153,6 @@ const cafeAddressQuery = encodeURIComponent(cafeAddress)
 const cafeDirectionsUrl = `https://www.google.com/maps/dir/?api=1&destination=${cafeAddressQuery}`
 const cafeMapEmbedUrl = `https://www.google.com/maps?q=${cafeAddressQuery}&output=embed`
 
-const predictSupportAnswer = (message, authUser, customerOrders = []) => {
-  const text = message.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim()
-  if (!text) return 'Please type a question and I’ll help you.'
-
-  if (/(\btrack\b|\bstatus\b|\barriv|\barrival\b|\bwhere is\b|\bmy order\b|\borders?\s+(coming|ready|late)|\bcoming\b|\betalagang\b|\beta\b)/.test(text)) {
-    if (!authUser) return 'Sign in first, open My orders, and select the order you want to track. Its current status and scheduled pickup or delivery time will be shown there.'
-    const activeOrder = [...customerOrders]
-      .filter((order) => !['completed', 'cancelled'].includes(order.status))
-      .sort((a, b) => new Date(b.createdAt || b.scheduledAt) - new Date(a.createdAt || a.scheduledAt))[0]
-    if (!activeOrder) return 'You do not have an active order right now. Open My orders to review your previous orders and their status.'
-    const scheduled = new Intl.DateTimeFormat('en-PH', {
-      dateStyle: 'medium',
-      timeStyle: 'short',
-      timeZone: manilaTimeZone
-    }).format(new Date(activeOrder.scheduledAt))
-    return `Your latest order (${activeOrder.orderNumber}) is ${activeOrder.status.replaceAll('_', ' ')}. ${activeOrder.fulfillment === 'pickup' ? 'Pickup' : 'Delivery'} is scheduled for ${scheduled}. Open My orders for the full details.`
-  }
-  if (/(password|passcode|credential|login)/.test(text)) {
-    if (!authUser) return 'To change your password, sign in first, then open Profile in your customer dashboard and use the Change password section.'
-    return 'Open Profile from the customer dashboard, enter your current password and a new password of at least 8 characters, then select Update password.'
-  }
-  if (/(\bhours?\b|\bopen\b|\bclose\b|\bopening\b|\bclosing\b|\bwhen\b.*\b(open|close)\b|\bwhat time\b.*\b(open|close)\b)/.test(text)) {
-    return 'Grounded Brew Café is open every day from 9:00 AM to 9:00 PM (Asia/Manila). Pickup and delivery scheduling starts at 9:00 AM and ends at 8:30 PM.'
-  }
-  if (/(address|location|where|direction|map)/.test(text)) {
-    return `We are located at ${cafeAddress}.`
-  }
-  if (/(pickup|collect|takeout)/.test(text)) {
-    return 'Use Order Online, add items to your cart, choose Pickup at checkout, and select a 30-minute time slot. Pickup is available from 9:00 AM to 8:30 PM.'
-  }
-  if (/(deliver|delivery|shipping|road|address)/.test(text)) {
-    return 'Delivery is shown during checkout when available. Enter your complete address and calculate the delivery quote before placing the order.'
-  }
-  if (/(payment|pay|gcash|cash|card)/.test(text)) {
-    return 'Available payment methods are shown at checkout. Choose the method offered for your order and follow the instructions displayed before confirming.'
-  }
-  if (/(\bcancel\b|\bcancellation\b|\brefund\b)/.test(text)) {
-    return 'Open My orders and review the order status before requesting a cancellation or refund. If staff has already confirmed or prepared it, contact the café directly for the next step.'
-  }
-  if (/(\breceipt\b|\binvoice\b|\breorder\b)/.test(text)) {
-    if (!authUser) return 'Sign in and open My orders to view the order number, items, total, payment status, and schedule.'
-    return 'Open My orders to view your order number, item details, total, payment status, and scheduled pickup or delivery time.'
-  }
-  if (/(place|place order|checkout|cart|how.*order|order.*how)/.test(text)) {
-    return 'Sign in, open Order Online, add items to your cart, then choose Checkout. Select pickup or delivery, a schedule, your phone number, and an available payment method.'
-  }
-  if (/(menu|food|drink|coffee|latte|price|recommend|best|sweet|frappe|milkshake)/.test(text)) {
-    const words = text.split(' ').filter((word) => word.length > 2)
-    const allItems = Object.values(menuData).flat()
-    const matches = allItems.filter((item) => {
-      const searchable = `${item.name} ${item.description}`.toLowerCase()
-      return words.some((word) => searchable.includes(word))
-    }).slice(0, 4)
-    if (matches.length) {
-      return `Here are a few matches: ${matches.map((item) => `${item.name} (${item.priceDisplay})`).join('; ')}. Open Menu or Order Online to see more details.`
-    }
-    return 'Our menu includes coffee, signature lattes, milkshakes, breads, and starters. Open Menu or Order Online to browse every item and price.'
-  }
-  if (/(hello|hi|hey|thanks|thank you)/.test(text)) {
-    return 'Hello! I can help with café hours, menu items and prices, ordering, pickup, delivery, payment, or your account password.'
-  }
-  return 'I am not sure about that request yet. Tell me whether you need help with an order status, café hours, the menu, pickup or delivery, payment, a receipt, or changing a password.'
-}
-
 const ContactIcon = ({ type }) => {
   const iconPaths = {
     location: <><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" /><circle cx="12" cy="10" r="2.5" /></>,
@@ -249,6 +185,92 @@ const CustomerNavIcon = ({ type }) => {
   )
 }
 
+const edgeChatBaseUrl = 'https://vdk-viber-runtime-prod.bot.botpress.host'
+const edgeChatBotId = 'bf48d01a-4f8b-47f6-a774-b7e67dab6149'
+let edgeChatScriptPromise
+
+const loadEdgeChatScript = () => {
+  if (window.VdkEdgeWebchat) return Promise.resolve(window.VdkEdgeWebchat)
+  if (edgeChatScriptPromise) return edgeChatScriptPromise
+
+  edgeChatScriptPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script')
+    script.src = `${edgeChatBaseUrl}/edge/webchat.js`
+    script.async = true
+    script.onload = () => {
+      if (window.VdkEdgeWebchat) resolve(window.VdkEdgeWebchat)
+      else reject(new Error('The chat agent did not initialize.'))
+    }
+    script.onerror = () => reject(new Error('Could not load the chat agent.'))
+    document.body.appendChild(script)
+  }).catch((error) => {
+    edgeChatScriptPromise = null
+    throw error
+  })
+
+  return edgeChatScriptPromise
+}
+
+const EdgeChat = () => {
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    let active = true
+    const controller = new AbortController()
+    const stylesheetId = 'botpress-edge-webchat-styles'
+
+    if (!document.getElementById(stylesheetId)) {
+      const stylesheet = document.createElement('link')
+      stylesheet.id = stylesheetId
+      stylesheet.rel = 'stylesheet'
+      stylesheet.href = `${edgeChatBaseUrl}/edge/webchat.css`
+      document.head.appendChild(stylesheet)
+    }
+
+    const mountChat = async () => {
+      try {
+        const [webchatSdk, response] = await Promise.all([
+          loadEdgeChatScript(),
+          fetch(`${edgeChatBaseUrl}/edge/bots/${edgeChatBotId}/config`, { signal: controller.signal })
+        ])
+        if (!response.ok) throw new Error('Could not load the chat agent configuration.')
+        const { webchat } = await response.json()
+        if (!active) return
+
+        webchatSdk.mount({
+          ...webchat,
+          mode: 'embed',
+          theme: 'light',
+          color: '#531718',
+          baseUrl: edgeChatBaseUrl,
+          botId: edgeChatBotId,
+          target: document.getElementById('edge-chat')
+        })
+        setLoading(false)
+      } catch (loadError) {
+        if (!active || loadError.name === 'AbortError') return
+        setError(loadError.message || 'The chat agent is unavailable right now.')
+        setLoading(false)
+      }
+    }
+
+    mountChat()
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [])
+
+  return (
+    <>
+      {loading && <p className={styles.supportStatus} role="status">Connecting to the chat agent…</p>}
+      {error && <p className={styles.supportError} role="alert">{error}</p>}
+      <div id="edge-chat" className={styles.supportEmbed} />
+    </>
+  )
+}
+
 const HeroSection = ({ customerDashboard = false }) => {
   const [activePage, setActivePage] = useState(customerDashboard ? 'Dashboard' : 'Home')
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
@@ -277,6 +299,8 @@ const HeroSection = ({ customerDashboard = false }) => {
   const [customerOrdersError, setCustomerOrdersError] = useState('')
   const [customerOrdersBusy, setCustomerOrdersBusy] = useState(false)
   const [customerOrderPaymentBusyId, setCustomerOrderPaymentBusyId] = useState(null)
+  const [orderRequestDraft, setOrderRequestDraft] = useState(null)
+  const [orderRequestBusyId, setOrderRequestBusyId] = useState('')
   const [authUser, setAuthUser] = useState(null)
   const [showAuth, setShowAuth] = useState(false)
   const [authMode, setAuthMode] = useState('login')
@@ -295,10 +319,6 @@ const HeroSection = ({ customerDashboard = false }) => {
   const [passwordError, setPasswordError] = useState('')
   const [passwordSuccess, setPasswordSuccess] = useState('')
   const [supportOpen, setSupportOpen] = useState(false)
-  const [supportInput, setSupportInput] = useState('')
-  const [supportMessages, setSupportMessages] = useState([
-    { role: 'assistant', text: 'How can I help you today?' }
-  ])
 
   useEffect(() => {
     if (customerDashboard) setActivePage('Dashboard')
@@ -684,15 +704,27 @@ const HeroSection = ({ customerDashboard = false }) => {
     }
   }
 
-  const sendSupportMessage = (message) => {
-    const text = message.trim()
-    if (!text) return
-    setSupportMessages((current) => [
-      ...current,
-      { role: 'user', text },
-      { role: 'assistant', text: predictSupportAnswer(text, authUser, customerOrders) }
-    ])
-    setSupportInput('')
+  const submitOrderRequest = async (event) => {
+    event.preventDefault()
+    if (!orderRequestDraft) return
+    const { orderId, type, reason } = orderRequestDraft
+    setOrderRequestBusyId(orderId)
+    setCustomerOrdersError('')
+    try {
+      const response = await apiFetch(`/api/orders/${encodeURIComponent(orderId)}/requests`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type, reason })
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error || 'Could not submit your request.')
+      setCustomerOrders((current) => current.map((order) => order.id === result.order.id ? result.order : order))
+      setOrderRequestDraft(null)
+    } catch (error) {
+      setCustomerOrdersError(error.message || 'Could not submit your request.')
+    } finally {
+      setOrderRequestBusyId('')
+    }
   }
 
   const handleProfileImage = async (file) => {
@@ -1257,7 +1289,10 @@ const HeroSection = ({ customerDashboard = false }) => {
             ) : (
               <div className={styles.orderHistoryList}>
                 {customerOrders.map((order) => (
-                  <article className={styles.orderHistoryCard} key={order.id}>
+                  <article
+                    className={styles.orderHistoryCard}
+                    key={order.id}
+                  >
                     <div className={styles.orderHistoryHeading}>
                       <div>
                         <h2>{order.orderNumber}</h2>
@@ -1266,6 +1301,7 @@ const HeroSection = ({ customerDashboard = false }) => {
                           timeStyle: 'short',
                           timeZone: manilaTimeZone
                         }).format(new Date(order.scheduledAt))}</p>
+                        <p>Order status: {order.status.replaceAll('_', ' ')}</p>
                       </div>
                       <strong>{paymentStatusLabel(order.paymentStatus)}</strong>
                     </div>
@@ -1274,9 +1310,77 @@ const HeroSection = ({ customerDashboard = false }) => {
                         <li key={item.id}>{item.quantity} × {item.name} <span>{formatPHP(item.lineTotalCents)}</span></li>
                       ))}
                     </ul>
+                    <div className={styles.orderHistoryBreakdown}>
+                      <p><span>Subtotal</span><span>{formatPHP(order.subtotalCents)}</span></p>
+                      {order.fulfillment === 'delivery' && (
+                        <p><span>Delivery fee</span><span>{formatPHP(order.deliveryFeeCents)}</span></p>
+                      )}
+                    </div>
                     <p className={styles.orderHistoryTotal}>
                       Total: {formatPHP(order.totalCents)} · Payment: {order.paymentMethod === 'maya' ? 'Maya' : order.paymentMethod === 'gcash' ? 'GCash online transfer' : 'Cash'} · {paymentStatusLabel(order.paymentStatus)}
                     </p>
+                    {order.deliveryAddress && <p className={styles.orderHistoryMeta}>Delivery address: {order.deliveryAddress}</p>}
+                    <div className={styles.orderHistoryActions}>
+                      {!['completed', 'cancelled'].includes(order.status)
+                        && !(order.requests || []).some((request) => (
+                          request.type === 'cancellation' && ['pending', 'approved', 'completed'].includes(request.status)
+                        )) && (
+                          <button
+                            type="button"
+                            className={styles.orderHistorySecondary}
+                            onClick={() => setOrderRequestDraft({ orderId: order.id, type: 'cancellation', reason: '' })}
+                          >
+                            Request cancellation
+                          </button>
+                        )}
+                    </div>
+                    {(order.requests || []).filter((request) => request.type === 'cancellation').map((request) => (
+                      <div className={styles.orderRequestRecord} key={request.id} aria-live="polite">
+                        <strong>
+                            Cancellation request · {
+                            request.status === 'pending'
+                              ? 'Awaiting staff review'
+                                : request.status === 'approved'
+                                  ? 'Approved'
+                                  : request.status === 'completed'
+                                    ? 'Completed'
+                                    : 'Not approved'
+                          }
+                        </strong>
+                        {request.reason && <p>Reason: {request.reason}</p>}
+                        {request.staffNote && <p>Staff note: {request.staffNote}</p>}
+                      </div>
+                    ))}
+                    {orderRequestDraft?.orderId === order.id && (
+                      <form className={styles.orderRequestForm} onSubmit={submitOrderRequest}>
+                        <p>Your order will remain active while staff reviews this request.</p>
+                        <label>
+                          Reason (optional)
+                          <textarea
+                            value={orderRequestDraft.reason}
+                            maxLength={500}
+                            onChange={(event) => setOrderRequestDraft((current) => ({ ...current, reason: event.target.value }))}
+                          />
+                        </label>
+                        <div className={styles.orderHistoryActions}>
+                          <button
+                            type="submit"
+                            className={styles.orderHistoryPayButton}
+                            disabled={orderRequestBusyId === order.id}
+                          >
+                            {orderRequestBusyId === order.id ? 'Submitting…' : 'Submit request'}
+                          </button>
+                          <button
+                            type="button"
+                            className={styles.orderHistorySecondary}
+                            onClick={() => setOrderRequestDraft(null)}
+                            disabled={orderRequestBusyId === order.id}
+                          >
+                            Close form
+                          </button>
+                        </div>
+                      </form>
+                    )}
                     {order.paymentMethod === 'maya'
                       && order.paymentStatus === 'unpaid'
                       && !['cancelled', 'completed'].includes(order.status) && (
@@ -1784,44 +1888,12 @@ const HeroSection = ({ customerDashboard = false }) => {
             <header className={styles.supportHeader}>
               <div>
                 <span>GROUNDED BREW CAFÉ</span>
-                <h2>Chat with my Agent</h2>
+                <h2>Café Assistant</h2>
+                <p>Ask us about the menu, ordering, or the café.</p>
               </div>
               <button type="button" onClick={() => setSupportOpen(false)} aria-label="Close support">×</button>
             </header>
-            <div className={styles.supportMessages} aria-live="polite">
-              {supportMessages.map((message, index) => (
-                <p key={`${message.role}-${index}`} className={message.role === 'user' ? styles.supportUser : styles.supportAssistant}>
-                  {message.text}
-                </p>
-              ))}
-            </div>
-            <div className={styles.supportSuggestions}>
-              {['What time do you open?', 'Show me the menu', 'Track my order', 'How do I place an order?', 'How do I change my password?'].map((question) => (
-                <button type="button" key={question} onClick={() => sendSupportMessage(question)}>
-                  {question}
-                </button>
-              ))}
-            </div>
-            <form
-              className={styles.supportForm}
-              onSubmit={(event) => {
-                event.preventDefault()
-                sendSupportMessage(supportInput)
-              }}
-            >
-              <input
-                value={supportInput}
-                onChange={(event) => setSupportInput(event.target.value)}
-                placeholder="Type your question…"
-                aria-label="Message the support agent"
-              />
-              <button
-                type="button"
-                onClick={() => sendSupportMessage(supportInput)}
-              >
-                Send
-              </button>
-            </form>
+            <EdgeChat />
           </section>
         )}
         <button

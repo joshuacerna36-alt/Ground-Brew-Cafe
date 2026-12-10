@@ -294,6 +294,7 @@ function serializeOrder(order, users) {
   const customer = users.find((user) => user.id === order.customerId)
   return {
     ...order,
+    requests: order.requests || [],
     customerName: customer?.display_name ?? 'Deleted account',
     customerEmail: customer?.email ?? ''
   }
@@ -521,6 +522,7 @@ function placeOrder(user, body) {
     paymentMethod: 'cash',
     paymentStatus: 'unpaid',
     status: 'received',
+    requests: [],
     createdAt: now,
     updatedAt: now
   }
@@ -533,6 +535,7 @@ function updateOrder(orderId, body) {
 
   const nextStatus = body.status ?? order.status
   const nextPaymentStatus = body.paymentStatus ?? order.paymentStatus
+  const previousPaymentStatus = order.paymentStatus
   if (!ORDER_STATUSES.includes(nextStatus) || !PAYMENT_STATUSES.includes(nextPaymentStatus)) {
     throw fail(400, 'Choose a valid order or payment status.')
   }
@@ -561,6 +564,105 @@ function updateOrder(orderId, body) {
   order.status = nextStatus
   order.paymentStatus = nextPaymentStatus
   order.updatedAt = Date.now()
+  if (nextPaymentStatus === 'refunded' && nextPaymentStatus !== previousPaymentStatus) {
+    order.requests = (order.requests || []).map((request) => (
+      request.type === 'refund' && ['pending', 'approved'].includes(request.status)
+        ? { ...request, status: 'completed', updatedAt: order.updatedAt }
+        : request
+    ))
+  }
+  saveOrders(orders)
+  return { status: 200, body: { order: serializeOrder(order, loadUsers()) } }
+}
+
+function createOrderRequest(orderId, body) {
+  const user = requireUser()
+  const orders = loadOrders()
+  const order = orders.find((item) => item.id === orderId)
+  if (!order) return { status: 404, body: { error: 'Order not found.' } }
+  if (order.customerId !== user.id) return { status: 403, body: { error: 'You do not have permission to access this order.' } }
+
+  const type = body.type
+  const reason = typeof body.reason === 'string' ? body.reason.trim() : ''
+  if (!['cancellation', 'refund'].includes(type)) throw fail(400, 'Choose a cancellation or refund request.')
+  if (reason.length > 500) throw fail(400, 'The request reason must be 500 characters or fewer.')
+  if (type === 'cancellation' && ['completed', 'cancelled'].includes(order.status)) {
+    throw fail(409, 'This order can no longer be submitted for cancellation review.')
+  }
+  if (type === 'refund' && order.paymentStatus !== 'paid') {
+    throw fail(409, 'Only paid orders can be submitted for refund review.')
+  }
+
+  const requests = order.requests || []
+  if (requests.some((request) => request.type === type && request.status === 'pending')) {
+    throw fail(409, 'A request of this type is already awaiting staff review.')
+  }
+  const latestRequest = requests.find((request) => request.type === type)
+  if (latestRequest && ['approved', 'completed'].includes(latestRequest.status)) {
+    throw fail(409, 'This request has already been approved or completed.')
+  }
+
+  const now = Date.now()
+  const orderRequest = {
+    id: randomId(),
+    type,
+    reason,
+    status: 'pending',
+    staffNote: '',
+    createdAt: now,
+    updatedAt: now
+  }
+  order.requests = [orderRequest, ...requests]
+  saveOrders(orders)
+  return { status: 201, body: { order: serializeOrder(order, loadUsers()) } }
+}
+
+function reviewOrderRequest(orderId, requestId, body) {
+  const orders = loadOrders()
+  const order = orders.find((item) => item.id === orderId)
+  if (!order) return { status: 404, body: { error: 'Order not found.' } }
+  const orderRequest = (order.requests || []).find((request) => request.id === requestId)
+  if (!orderRequest) return { status: 404, body: { error: 'Order request not found.' } }
+
+  const status = body.status
+  const staffNote = typeof body.staffNote === 'string' ? body.staffNote.trim() : ''
+  if (!['approved', 'denied', 'completed'].includes(status)) {
+    throw fail(400, 'Choose an approved, denied, or completed request status.')
+  }
+  if (staffNote.length > 500) throw fail(400, 'The staff note must be 500 characters or fewer.')
+
+  const completesRefund = orderRequest.type === 'refund'
+    && orderRequest.status === 'approved'
+    && status === 'completed'
+  if (orderRequest.status !== 'pending' && !completesRefund) throw fail(409, 'This order request has already been reviewed.')
+  if (status === 'completed' && !completesRefund) throw fail(409, 'Only an approved refund request can be marked completed.')
+  if (orderRequest.status === 'pending' && status === 'approved' && orderRequest.type === 'cancellation'
+    && order.status === 'completed') {
+    throw fail(409, 'A completed order cannot be cancelled.')
+  }
+  if (completesRefund && order.paymentStatus !== 'paid') {
+    throw fail(409, 'The order must still be paid before a refund can be marked processed.')
+  }
+
+  const now = Date.now()
+  if (orderRequest.type === 'cancellation' && status === 'approved') {
+    order.status = 'cancelled'
+    order.updatedAt = now
+  }
+  if (completesRefund) {
+    order.paymentStatus = 'refunded'
+    order.updatedAt = now
+  }
+  orderRequest.status = status
+  orderRequest.staffNote = staffNote
+  orderRequest.updatedAt = now
+  if (order.paymentStatus === 'refunded') {
+    order.requests = (order.requests || []).map((request) => (
+      request.type === 'refund' && ['pending', 'approved'].includes(request.status)
+        ? { ...request, status: 'completed', updatedAt: now }
+        : request
+    ))
+  }
   saveOrders(orders)
   return { status: 200, body: { order: serializeOrder(order, loadUsers()) } }
 }
@@ -593,11 +695,26 @@ async function handleBusiness(pathname, method, body) {
     return { status: 201, body: { order: serializeOrder(order, loadUsers()) } }
   }
 
+  const customerOrderRequestMatch = /^\/api\/orders\/([^/]+)\/requests$/.exec(pathname)
+  if (customerOrderRequestMatch && method === 'POST') {
+    return createOrderRequest(decodeURIComponent(customerOrderRequestMatch[1]), body)
+  }
+
   if (pathname === '/api/staff/orders' && method === 'GET') {
     requireStaff()
     const users = loadUsers()
     const orders = [...loadOrders()].sort((a, b) => b.createdAt - a.createdAt)
     return { status: 200, body: { orders: orders.map((order) => serializeOrder(order, users)) } }
+  }
+
+  const orderRequestReviewMatch = /^\/api\/staff\/orders\/([^/]+)\/requests\/([^/]+)$/.exec(pathname)
+  if (orderRequestReviewMatch && method === 'PATCH') {
+    requireStaff()
+    return reviewOrderRequest(
+      decodeURIComponent(orderRequestReviewMatch[1]),
+      decodeURIComponent(orderRequestReviewMatch[2]),
+      body
+    )
   }
 
   const orderMatch = /^\/api\/staff\/orders\/([^/]+)$/.exec(pathname)
@@ -666,7 +783,14 @@ async function handleBusiness(pathname, method, body) {
       })
       saveUsers(users)
       saveOrders(loadOrders().map((order) => (
-        order.customerId === target.id ? { ...order, contactPhone: '', deliveryAddress: null } : order
+        order.customerId === target.id
+          ? {
+            ...order,
+            contactPhone: '',
+            deliveryAddress: null,
+            requests: (order.requests || []).map((request) => ({ ...request, reason: '', staffNote: '' }))
+          }
+          : order
       )))
       return { status: 200, body: { ok: true } }
     }

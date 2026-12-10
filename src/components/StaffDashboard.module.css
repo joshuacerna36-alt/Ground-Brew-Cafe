@@ -238,6 +238,62 @@
   text-transform: capitalize;
 }
 
+.requestList {
+  display: grid;
+  gap: 10px;
+  margin-top: 16px;
+  border-top: 1px solid #eee4dc;
+  padding-top: 14px;
+}
+
+.requestList h3 {
+  margin: 0;
+  color: #531718;
+  font-size: 13px;
+}
+
+.requestCard {
+  border: 1px solid #eadfd7;
+  border-radius: 8px;
+  padding: 12px;
+  background: #fffaf6;
+}
+
+.requestHeading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: #531718;
+  font-size: 12px;
+}
+
+.requestStatus {
+  color: #8a4b1e;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: capitalize;
+}
+
+.requestCard > p,
+.requestActions > p {
+  margin: 7px 0 0;
+  color: #665b56;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.requestActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.requestActions > p {
+  flex-basis: 100%;
+}
+
 .actions {
   display: flex;
   flex-wrap: wrap;

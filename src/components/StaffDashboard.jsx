@@ -109,6 +109,57 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
     }
   }
 
+  const reviewOrderRequest = async (order, request, status) => {
+    if (status === 'approved' && request.type === 'cancellation'
+      && !window.confirm(`Approve cancellation for ${order.orderNumber}? This will mark the order cancelled.`)) return
+    if (status === 'completed' && request.type === 'refund'
+      && !window.confirm(`Confirm the refund for ${order.orderNumber} has actually been processed?`)) return
+
+    setBusyId(order.id)
+    setError('')
+    try {
+      const response = await apiFetch(
+        `/api/staff/orders/${encodeURIComponent(order.id)}/requests/${encodeURIComponent(request.id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status })
+        }
+      )
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error || 'Could not update this order request.')
+      await loadDashboard()
+    } catch (reviewError) {
+      setError(reviewError.message || 'Could not update this order request.')
+    } finally {
+      setBusyId('')
+    }
+  }
+
+  const printStaffReceipt = (order) => {
+    if (!['admin', 'staff'].includes(user.role)) {
+      setError('Only staff and administrators can print order receipts.')
+      return
+    }
+
+    const receipt = Array.from(document.querySelectorAll('[data-order-receipt]'))
+      .find((element) => element.dataset.orderReceipt === order.id)
+    if (!receipt) {
+      setError('Could not prepare this order receipt. Please refresh the dashboard and try again.')
+      return
+    }
+
+    const cleanup = () => {
+      receipt.removeAttribute('data-printing-receipt')
+      document.body.classList.remove('printing-order-receipt')
+      window.removeEventListener('afterprint', cleanup)
+    }
+    receipt.setAttribute('data-printing-receipt', 'true')
+    document.body.classList.add('printing-order-receipt')
+    window.addEventListener('afterprint', cleanup)
+    window.print()
+  }
+
   const updateAccount = async (account, changes) => {
     setBusyId(account.id)
     setError('')
@@ -317,7 +368,14 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
           ) : (
             <section className={styles.orderList} aria-label={section === 'Payments' ? 'Order payments' : 'Customer orders'}>
               {visibleOrders.map((order) => (
-            <article className={styles.orderCard} key={order.id}>
+            <article className={styles.orderCard} key={order.id} data-order-receipt={order.id}>
+              <div className="receipt-print-header">
+                <h2>Grounded Brew Café</h2>
+                <p>3 Limaria Building Maa Road, Davao City, Philippines</p>
+                <p>(082) 298 5820 · groundedbrewcafe@gmail.com</p>
+                <p>Order receipt · {order.orderNumber}</p>
+                <p>Placed {dateTime(order.createdAt)}</p>
+              </div>
               <div className={styles.orderTop}>
                 <div>
                   <p className={styles.orderNumber}>{order.orderNumber}</p>
@@ -349,9 +407,73 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
                 <p className={styles.total}><span>Total</span><span>{currency(order.totalCents)}</span></p>
               </div>
               <p className={styles.payment}>
-                Payment: {order.paymentMethod === 'gcash' ? 'GCash online transfer' : 'Cash'} · {order.paymentStatus === 'paid' ? 'Confirmed / paid' : order.paymentStatus === 'unpaid' ? 'Pending' : 'Refunded'}
+                Payment: {order.paymentMethod === 'maya' ? 'Maya' : order.paymentMethod === 'gcash' ? 'GCash online transfer' : 'Cash'} · {order.paymentStatus === 'paid' ? 'Confirmed / paid' : order.paymentStatus === 'unpaid' ? 'Pending' : 'Refunded'}
               </p>
-              <div className={styles.actions}>
+              <div className="receipt-print-details">
+                <p>Customer: {order.customerName}</p>
+                <p>Scheduled: {dateTime(order.scheduledAt)}</p>
+                <p>Contact phone: {order.contactPhone}</p>
+                <p>Order status: {statusLabels[order.status] || order.status}</p>
+                {order.deliveryAddress && <p>Delivery address: {order.deliveryAddress}</p>}
+              </div>
+              {(order.requests || []).length > 0 && (
+                <section className={styles.requestList} data-receipt-controls="true" aria-label={`Customer requests for ${order.orderNumber}`}>
+                  <h3>Customer requests</h3>
+                  {order.requests.map((request) => (
+                    <article className={styles.requestCard} key={request.id}>
+                      <div className={styles.requestHeading}>
+                        <strong>{request.type === 'cancellation' ? 'Cancellation' : 'Refund'} request</strong>
+                        <span className={styles.requestStatus}>{request.status}</span>
+                      </div>
+                      {request.reason && <p>Customer reason: {request.reason}</p>}
+                      {request.staffNote && <p>Staff note: {request.staffNote}</p>}
+                      {request.status === 'pending' && (
+                        <div className={styles.requestActions}>
+                          <button
+                            type="button"
+                            className={styles.action}
+                            onClick={() => reviewOrderRequest(order, request, 'approved')}
+                            disabled={busyId === order.id}
+                          >
+                            Approve {request.type === 'cancellation' ? 'cancellation' : 'refund'}
+                          </button>
+                          <button
+                            type="button"
+                            className={styles.cancel}
+                            onClick={() => reviewOrderRequest(order, request, 'denied')}
+                            disabled={busyId === order.id}
+                          >
+                            Decline request
+                          </button>
+                        </div>
+                      )}
+                      {request.type === 'refund' && request.status === 'approved' && (
+                        <div className={styles.requestActions}>
+                          <p>After processing the refund outside this site, confirm it here to update the payment record.</p>
+                          <button
+                            type="button"
+                            className={styles.action}
+                            onClick={() => reviewOrderRequest(order, request, 'completed')}
+                            disabled={busyId === order.id}
+                          >
+                            Mark refund processed
+                          </button>
+                        </div>
+                      )}
+                    </article>
+                  ))}
+                </section>
+              )}
+              <div className={styles.actions} data-receipt-controls="true">
+                {['admin', 'staff'].includes(user.role) && (
+                  <button
+                    type="button"
+                    className={styles.action}
+                    onClick={() => printStaffReceipt(order)}
+                  >
+                    Print / save receipt
+                  </button>
+                )}
                 {getNextStatuses(order).map((status) => (
                   <button
                     type="button"
@@ -377,7 +499,11 @@ function StaffDashboard({ user, section = 'Orders', embedded = false, searchTerm
                   <button
                     type="button"
                     className={styles.cancel}
-                    onClick={() => updateOrder(order, { paymentStatus: 'refunded' })}
+                    onClick={() => {
+                      if (window.confirm(`Confirm the refund for ${order.orderNumber} has actually been processed?`)) {
+                        updateOrder(order, { paymentStatus: 'refunded' })
+                      }
+                    }}
                     disabled={busyId === order.id}
                   >
                     Mark refunded

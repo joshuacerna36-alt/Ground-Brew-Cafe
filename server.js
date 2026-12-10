@@ -139,6 +139,22 @@ if (ordersTable && !String(ordersTable.sql).includes("'maya'")) {
 }
 
 database.exec(`
+  CREATE TABLE IF NOT EXISTS order_requests (
+    id TEXT PRIMARY KEY,
+    order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    type TEXT NOT NULL CHECK(type IN ('cancellation', 'refund')),
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'denied', 'completed')),
+    staff_note TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS order_requests_order_created ON order_requests(order_id, created_at DESC);
+  CREATE UNIQUE INDEX IF NOT EXISTS order_requests_one_pending_per_type
+    ON order_requests(order_id, type) WHERE status = 'pending';
+`)
+
+database.exec(`
   CREATE TABLE IF NOT EXISTS maya_payments (
     id TEXT PRIMARY KEY,
     order_id TEXT NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
@@ -205,12 +221,20 @@ const statements = {
   useDeliveryQuote: database.prepare('UPDATE delivery_quotes SET used_at = ? WHERE id = ? AND used_at IS NULL'),
   findCustomerOrders: database.prepare('SELECT * FROM orders WHERE customer_id = ? ORDER BY created_at DESC LIMIT 100'),
   findStaffOrders: database.prepare("SELECT orders.*, users.display_name AS customer_name, CASE WHEN users.account_status = 'deleted' THEN '' ELSE users.email END AS customer_email FROM orders JOIN users ON users.id = orders.customer_id ORDER BY orders.created_at DESC LIMIT 500"),
+  findOrderRequests: database.prepare('SELECT * FROM order_requests WHERE order_id = ? ORDER BY created_at DESC, rowid DESC'),
+  findOrderRequest: database.prepare('SELECT * FROM order_requests WHERE id = ? AND order_id = ?'),
+  findLatestOrderRequest: database.prepare('SELECT status FROM order_requests WHERE order_id = ? AND type = ? ORDER BY created_at DESC, rowid DESC LIMIT 1'),
+  findPendingOrderRequest: database.prepare("SELECT id FROM order_requests WHERE order_id = ? AND type = ? AND status = 'pending'"),
+  insertOrderRequest: database.prepare("INSERT INTO order_requests (id, order_id, type, reason, status, staff_note, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', '', ?, ?)"),
+  updateOrderRequest: database.prepare('UPDATE order_requests SET status = ?, staff_note = ?, updated_at = ? WHERE id = ?'),
+  completeOpenRefundRequests: database.prepare("UPDATE order_requests SET status = 'completed', updated_at = ? WHERE order_id = ? AND type = 'refund' AND status IN ('pending', 'approved')"),
   updateOrder: database.prepare('UPDATE orders SET status = ?, payment_status = ?, updated_at = ? WHERE id = ?'),
   listUsers: database.prepare("SELECT id, display_name, email, role, account_status, created_at, CASE WHEN length(password_hash) > 0 AND length(password_salt) > 0 THEN 1 ELSE 0 END AS password_protected FROM users WHERE account_status != 'deleted' ORDER BY created_at DESC LIMIT 500"),
   updateUserAccess: database.prepare("UPDATE users SET role = ?, account_status = ? WHERE id = ? AND account_status != 'deleted'"),
   countActiveAdmins: database.prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND account_status = 'active'"),
   deleteUserQuotes: database.prepare('DELETE FROM delivery_quotes WHERE customer_id = ?'),
   anonymizeUserOrders: database.prepare("UPDATE orders SET contact_phone = '', delivery_address = NULL WHERE customer_id = ?"),
+  anonymizeUserOrderRequests: database.prepare("UPDATE order_requests SET reason = '', staff_note = '' WHERE order_id IN (SELECT id FROM orders WHERE customer_id = ?)"),
   anonymizeUser: database.prepare("UPDATE users SET display_name = 'Deleted account', email = 'deleted+' || id || '@deleted.invalid', password_hash = ?, password_salt = ?, role = 'customer', account_status = 'deleted', profile_image = NULL WHERE id = ? AND role != 'admin'"),
   countAdmins: database.prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin'")
 }
@@ -493,6 +517,9 @@ async function bootstrapAdmin() {
 
   const existing = statements.findUserByEmail.get(email)
   if (existing) {
+    if (existing.role !== 'admin') {
+      throw new Error('Configured ADMIN_EMAIL already belongs to a non-admin account; refusing to promote it.')
+    }
     database.prepare("UPDATE users SET role = 'admin', email_verified = 1, account_status = 'active' WHERE id = ?").run(existing.id)
     console.log(`Administrator account ready for ${email}.`)
     return
@@ -632,6 +659,15 @@ function serializeOrder(row) {
     paymentMethod: row.payment_method,
     paymentStatus: row.payment_status,
     status: row.status,
+    requests: statements.findOrderRequests.all(row.id).map((request) => ({
+      id: request.id,
+      type: request.type,
+      reason: request.reason,
+      status: request.status,
+      staffNote: request.staff_note,
+      createdAt: request.created_at,
+      updatedAt: request.updated_at
+    })),
     createdAt: row.created_at,
     updatedAt: row.updated_at
   }
@@ -997,6 +1033,50 @@ async function handleOrders(request, response, pathname) {
     return sendJson(response, 201, { order })
   }
 
+  const customerOrderRequestMatch = /^\/api\/orders\/([0-9a-f-]+)\/requests$/.exec(pathname)
+  if (customerOrderRequestMatch && request.method === 'POST') {
+    if (!isSameOrigin(request)) return sendJson(response, 403, { error: 'Cross-origin order requests are not allowed.' })
+    const user = requireUser(request, response)
+    if (!user) return
+    if (!allowBusinessAction(`order-request:${user.id}`, 10, 60 * 60 * 1000, response, 'Too many order requests were submitted. Please try again later.')) return
+    if (!request.headers['content-type']?.toLowerCase().startsWith('application/json')) {
+      return sendJson(response, 415, { error: 'Order requests must be submitted as JSON.' })
+    }
+
+    const body = await readJsonBody(request)
+    const type = body.type
+    const reason = typeof body.reason === 'string' ? body.reason.trim() : ''
+    if (!['cancellation', 'refund'].includes(type)) {
+      throw Object.assign(new Error('Choose a cancellation or refund request.'), { status: 400 })
+    }
+    if (reason.length > 500) {
+      throw Object.assign(new Error('The request reason must be 500 characters or fewer.'), { status: 400 })
+    }
+
+    const order = database.prepare('SELECT * FROM orders WHERE id = ?').get(customerOrderRequestMatch[1])
+    if (!order) return sendJson(response, 404, { error: 'Order not found.' })
+    if (order.customer_id !== user.id) return sendJson(response, 403, { error: 'You do not have permission to access this order.' })
+
+    if (type === 'cancellation' && ['completed', 'cancelled'].includes(order.status)) {
+      throw Object.assign(new Error('This order can no longer be submitted for cancellation review.'), { status: 409 })
+    }
+    if (type === 'refund' && order.payment_status !== 'paid') {
+      throw Object.assign(new Error('Only paid orders can be submitted for refund review.'), { status: 409 })
+    }
+    if (statements.findPendingOrderRequest.get(order.id, type)) {
+      throw Object.assign(new Error('A request of this type is already awaiting staff review.'), { status: 409 })
+    }
+    const latestRequest = statements.findLatestOrderRequest.get(order.id, type)
+    if (latestRequest && ['approved', 'completed'].includes(latestRequest.status)) {
+      throw Object.assign(new Error('This request has already been approved or completed.'), { status: 409 })
+    }
+
+    const now = Date.now()
+    statements.insertOrderRequest.run(randomUUID(), order.id, type, reason, now, now)
+    const updatedOrder = database.prepare('SELECT * FROM orders WHERE id = ?').get(order.id)
+    return sendJson(response, 201, { order: serializeOrder(updatedOrder) })
+  }
+
   const mayaRetryMatch = /^\/api\/orders\/([0-9a-f-]+)\/maya\/checkout$/.exec(pathname)
   if (mayaRetryMatch && request.method === 'POST') {
     if (!isSameOrigin(request)) return sendJson(response, 403, { error: 'Cross-origin payment requests are not allowed.' })
@@ -1134,7 +1214,74 @@ async function handleOrders(request, response, pathname) {
       throw Object.assign(new Error('That payment status transition is not allowed.'), { status: 409 })
     }
     statements.updateOrder.run(nextStatus, nextPaymentStatus, Date.now(), orderMatch[1])
+    if (nextPaymentStatus === 'refunded' && nextPaymentStatus !== current.payment_status) {
+      statements.completeOpenRefundRequests.run(Date.now(), orderMatch[1])
+    }
     const updated = database.prepare('SELECT orders.*, users.display_name AS customer_name, users.email AS customer_email FROM orders JOIN users ON users.id = orders.customer_id WHERE orders.id = ?').get(orderMatch[1])
+    return sendJson(response, 200, { order: serializeOrder(updated) })
+  }
+
+  const orderRequestReviewMatch = /^\/api\/staff\/orders\/([0-9a-f-]+)\/requests\/([0-9a-f-]+)$/.exec(pathname)
+  if (orderRequestReviewMatch && request.method === 'PATCH') {
+    if (!isSameOrigin(request)) return sendJson(response, 403, { error: 'Cross-origin order request updates are not allowed.' })
+    if (!requireStaff(request, response)) return
+    if (!request.headers['content-type']?.toLowerCase().startsWith('application/json')) {
+      return sendJson(response, 415, { error: 'Order request decisions must be submitted as JSON.' })
+    }
+
+    const body = await readJsonBody(request)
+    const status = body.status
+    const staffNote = typeof body.staffNote === 'string' ? body.staffNote.trim() : ''
+    if (!['approved', 'denied', 'completed'].includes(status)) {
+      throw Object.assign(new Error('Choose an approved, denied, or completed request status.'), { status: 400 })
+    }
+    if (staffNote.length > 500) {
+      throw Object.assign(new Error('The staff note must be 500 characters or fewer.'), { status: 400 })
+    }
+
+    const orderId = orderRequestReviewMatch[1]
+    const requestId = orderRequestReviewMatch[2]
+    const orderRequest = statements.findOrderRequest.get(requestId, orderId)
+    if (!orderRequest) return sendJson(response, 404, { error: 'Order request not found.' })
+    const order = database.prepare('SELECT * FROM orders WHERE id = ?').get(orderId)
+    if (!order) return sendJson(response, 404, { error: 'Order not found.' })
+
+    const completesRefund = orderRequest.type === 'refund'
+      && orderRequest.status === 'approved'
+      && status === 'completed'
+    if (orderRequest.status !== 'pending' && !completesRefund) {
+      throw Object.assign(new Error('This order request has already been reviewed.'), { status: 409 })
+    }
+    if (status === 'completed' && !completesRefund) {
+      throw Object.assign(new Error('Only an approved refund request can be marked completed.'), { status: 409 })
+    }
+    if (orderRequest.status === 'pending' && status === 'approved' && orderRequest.type === 'cancellation'
+      && order.status === 'completed') {
+      throw Object.assign(new Error('A completed order cannot be cancelled.'), { status: 409 })
+    }
+    if (completesRefund && order.payment_status !== 'paid') {
+      throw Object.assign(new Error('The order must still be paid before a refund can be marked processed.'), { status: 409 })
+    }
+
+    const now = Date.now()
+    database.exec('BEGIN IMMEDIATE')
+    try {
+      if (orderRequest.type === 'cancellation' && status === 'approved' && order.status !== 'cancelled') {
+        statements.updateOrder.run('cancelled', order.payment_status, now, orderId)
+      } else if (completesRefund) {
+        statements.updateOrder.run(order.status, 'refunded', now, orderId)
+      }
+      statements.updateOrderRequest.run(status, staffNote, now, requestId)
+      database.exec('COMMIT')
+    } catch (error) {
+      database.exec('ROLLBACK')
+      throw error
+    }
+
+    const updated = database.prepare(`
+      SELECT orders.*, users.display_name AS customer_name, users.email AS customer_email
+      FROM orders JOIN users ON users.id = orders.customer_id WHERE orders.id = ?
+    `).get(orderId)
     return sendJson(response, 200, { order: serializeOrder(updated) })
   }
 
@@ -1191,6 +1338,7 @@ async function handleOrders(request, response, pathname) {
         statements.deleteUserSessions.run(target.id)
         statements.deleteUserQuotes.run(target.id)
         statements.anonymizeUserOrders.run(target.id)
+        statements.anonymizeUserOrderRequests.run(target.id)
         statements.anonymizeUser.run(passwordHash.toString('base64url'), salt.toString('base64url'), target.id)
         database.exec('COMMIT')
       } catch (error) {

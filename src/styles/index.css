@@ -24,6 +24,69 @@ body {
   -moz-osx-font-smoothing: grayscale;
 }
 
+.receipt-print-header,
+.receipt-print-details {
+  display: none;
+}
+
+@media print {
+  @page {
+    margin: 18mm;
+  }
+
+  body.printing-order-receipt {
+    background: #fff !important;
+  }
+
+  body.printing-order-receipt * {
+    visibility: hidden !important;
+  }
+
+  body.printing-order-receipt [data-printing-receipt='true'],
+  body.printing-order-receipt [data-printing-receipt='true'] * {
+    visibility: visible !important;
+  }
+
+  body.printing-order-receipt [data-printing-receipt='true'] {
+    position: fixed !important;
+    inset: 0 auto auto 0 !important;
+    width: 100% !important;
+    border: 0 !important;
+    box-shadow: none !important;
+    color: #221b18 !important;
+  }
+
+  body.printing-order-receipt .receipt-print-header,
+  body.printing-order-receipt .receipt-print-details {
+    display: block !important;
+  }
+
+  body.printing-order-receipt .receipt-print-header {
+    margin-bottom: 20px;
+    border-bottom: 1px solid #d5c8bf;
+    padding-bottom: 14px;
+  }
+
+  body.printing-order-receipt .receipt-print-header h2 {
+    margin: 0 0 6px;
+    color: #531718;
+    font-size: 20px;
+  }
+
+  body.printing-order-receipt .receipt-print-header p,
+  body.printing-order-receipt .receipt-print-details p {
+    margin: 4px 0;
+    color: #3f3029;
+    font-size: 11px;
+  }
+
+  body.printing-order-receipt [data-printing-receipt='true'] button,
+  body.printing-order-receipt [data-printing-receipt='true'] form,
+  body.printing-order-receipt [data-printing-receipt='true'] [data-receipt-controls='true'] {
+    display: none !important;
+  }
+}
+
 .mayaResultPage {
   min-height: 100vh;
   display: grid;

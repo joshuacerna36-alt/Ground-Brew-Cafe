@@ -4,6 +4,7 @@ import { once } from 'node:events'
 import { createServer as createNetServer } from 'node:net'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
@@ -70,7 +71,7 @@ function nextScheduleSlot() {
   throw new Error('Could not find a valid order time for the integration test.')
 }
 
-test('scheduled orders, admin access, and staff order updates work', async () => {
+test('scheduled orders, customer requests, refund review, and staff order updates work', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'grounded-brew-orders-'))
   const databasePath = path.join(directory, 'accounts.sqlite')
   let child
@@ -166,6 +167,31 @@ test('scheduled orders, admin access, and staff order updates work', async () =>
     assert.equal(customerOrders.orders.length, 1)
     assert.equal(customerOrders.orders[0].id, placed.order.id)
 
+    const cancellationRequestResponse = await fetch(`${baseUrl}/api/orders/${placed.order.id}/requests`, {
+      method: 'POST',
+      headers: customerHeaders,
+      body: JSON.stringify({ type: 'cancellation', reason: 'I need to change my schedule.' })
+    })
+    assert.equal(cancellationRequestResponse.status, 201)
+    const cancellationRequestOrder = (await cancellationRequestResponse.json()).order
+    assert.equal(cancellationRequestOrder.status, 'received')
+    assert.equal(cancellationRequestOrder.requests[0].status, 'pending')
+    assert.equal(cancellationRequestOrder.requests[0].type, 'cancellation')
+
+    const duplicateCancellationRequest = await fetch(`${baseUrl}/api/orders/${placed.order.id}/requests`, {
+      method: 'POST',
+      headers: customerHeaders,
+      body: JSON.stringify({ type: 'cancellation' })
+    })
+    assert.equal(duplicateCancellationRequest.status, 409)
+
+    const unpaidRefundRequest = await fetch(`${baseUrl}/api/orders/${placed.order.id}/requests`, {
+      method: 'POST',
+      headers: customerHeaders,
+      body: JSON.stringify({ type: 'refund' })
+    })
+    assert.equal(unpaidRefundRequest.status, 409)
+
     const soldOutResponse = await fetch(`${baseUrl}/api/orders`, {
       method: 'POST',
       headers: customerHeaders,
@@ -204,6 +230,12 @@ test('scheduled orders, admin access, and staff order updates work', async () =>
     assert.equal(administrator.user.role, 'admin')
     const adminCookie = adminLoginResponse.headers.get('set-cookie').split(';')[0]
     const adminHeaders = { 'Content-Type': 'application/json', Cookie: adminCookie }
+    const requestForAnotherCustomersOrder = await fetch(`${baseUrl}/api/orders/${placed.order.id}/requests`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ type: 'cancellation' })
+    })
+    assert.equal(requestForAnotherCustomersOrder.status, 403)
     const accountListResponse = await fetch(`${baseUrl}/api/staff/users`, { headers: { Cookie: adminCookie } })
     const accountList = await accountListResponse.json()
     assert.equal(accountListResponse.status, 200)
@@ -223,6 +255,18 @@ test('scheduled orders, admin access, and staff order updates work', async () =>
     assert.equal(staffOrdersResponse.status, 200)
     assert.equal(staffOrders.orders.length, 1)
     assert.equal(staffOrders.orders[0].customerEmail, 'customer@example.test')
+    const pendingCancellation = staffOrders.orders[0].requests[0]
+    assert.equal(pendingCancellation.status, 'pending')
+    const deniedCancellation = await fetch(`${baseUrl}/api/staff/orders/${placed.order.id}/requests/${pendingCancellation.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ status: 'denied', staffNote: 'Please contact the café for help.' })
+    })
+    assert.equal(deniedCancellation.status, 200)
+    const deniedOrder = (await deniedCancellation.json()).order
+    assert.equal(deniedOrder.status, 'received')
+    assert.equal(deniedOrder.requests[0].status, 'denied')
+    assert.equal(deniedOrder.requests[0].staffNote, 'Please contact the café for help.')
 
     const invalidTransition = await fetch(`${baseUrl}/api/staff/orders/${placed.order.id}`, {
       method: 'PATCH',
@@ -272,6 +316,71 @@ test('scheduled orders, admin access, and staff order updates work', async () =>
     const completedOrder = (await completeResponse.json()).order
     assert.equal(completedOrder.status, 'completed')
     assert.equal(completedOrder.paymentStatus, 'paid')
+
+    const completedOrderCancellation = await fetch(`${baseUrl}/api/orders/${placed.order.id}/requests`, {
+      method: 'POST',
+      headers: customerHeaders,
+      body: JSON.stringify({ type: 'cancellation' })
+    })
+    assert.equal(completedOrderCancellation.status, 409)
+
+    const refundRequestResponse = await fetch(`${baseUrl}/api/orders/${placed.order.id}/requests`, {
+      method: 'POST',
+      headers: customerHeaders,
+      body: JSON.stringify({ type: 'refund', reason: 'I was charged but need assistance.' })
+    })
+    assert.equal(refundRequestResponse.status, 201)
+    const refundRequestOrder = (await refundRequestResponse.json()).order
+    const refundRequest = refundRequestOrder.requests.find((item) => item.type === 'refund')
+    assert.equal(refundRequest.status, 'pending')
+
+    const approveRefund = await fetch(`${baseUrl}/api/staff/orders/${placed.order.id}/requests/${refundRequest.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ status: 'approved' })
+    })
+    assert.equal(approveRefund.status, 200)
+    const approvedRefundOrder = (await approveRefund.json()).order
+    assert.equal(approvedRefundOrder.paymentStatus, 'paid')
+    assert.equal(approvedRefundOrder.requests.find((item) => item.id === refundRequest.id).status, 'approved')
+
+    const completeRefund = await fetch(`${baseUrl}/api/staff/orders/${placed.order.id}/requests/${refundRequest.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ status: 'completed' })
+    })
+    assert.equal(completeRefund.status, 200)
+    const refundedOrder = (await completeRefund.json()).order
+    assert.equal(refundedOrder.paymentStatus, 'refunded')
+    assert.equal(refundedOrder.requests.find((item) => item.id === refundRequest.id).status, 'completed')
+
+    const cancellationTestOrderResponse = await fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: customerHeaders,
+      body: JSON.stringify({
+        items: [{ id: 103, quantity: 1 }],
+        fulfillment: 'pickup',
+        scheduledAt: nextScheduleSlot(),
+        contactPhone: '+639171234567',
+        paymentMethod: 'cash'
+      })
+    })
+    assert.equal(cancellationTestOrderResponse.status, 201)
+    const cancellationTestOrder = (await cancellationTestOrderResponse.json()).order
+    const approveCancellationRequest = await fetch(`${baseUrl}/api/orders/${cancellationTestOrder.id}/requests`, {
+      method: 'POST',
+      headers: customerHeaders,
+      body: JSON.stringify({ type: 'cancellation' })
+    })
+    assert.equal(approveCancellationRequest.status, 201)
+    const cancellationRequestId = (await approveCancellationRequest.json()).order.requests[0].id
+    const approveCancellation = await fetch(`${baseUrl}/api/staff/orders/${cancellationTestOrder.id}/requests/${cancellationRequestId}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ status: 'approved' })
+    })
+    assert.equal(approveCancellation.status, 200)
+    assert.equal((await approveCancellation.json()).order.status, 'cancelled')
 
     const promoteResponse = await fetch(`${baseUrl}/api/staff/users/${customer.user.id}`, {
       method: 'PATCH',
@@ -382,6 +491,7 @@ test('scheduled orders, admin access, and staff order updates work', async () =>
     assert.equal(retainedOrder.customerName, 'Deleted account')
     assert.equal(retainedOrder.customerEmail, '')
     assert.equal(retainedOrder.contactPhone, '')
+    assert.ok(retainedOrder.requests.every((request) => request.reason === '' && request.staffNote === ''))
     const remainingAccounts = await fetch(`${baseUrl}/api/staff/users`, { headers: { Cookie: adminCookie } })
     assert.equal((await remainingAccounts.json()).users.some((account) => account.id === customer.user.id), false)
 
@@ -392,6 +502,74 @@ test('scheduled orders, admin access, and staff order updates work', async () =>
     })
     assert.equal(crossOriginUpdate.status, 403)
     await crossOriginUpdate.json()
+  } finally {
+    if (child) await stopServer(child)
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('server refuses to promote a pre-existing non-admin account during admin bootstrap', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'grounded-brew-admin-bootstrap-'))
+  const databasePath = path.join(directory, 'accounts.sqlite')
+  const email = 'admin@example.test'
+  let child
+  let output = ''
+  try {
+    const database = new DatabaseSync(databasePath)
+    database.exec(`
+      CREATE TABLE users (
+        id TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL,
+        email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        password_hash TEXT NOT NULL,
+        password_salt TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'customer',
+        profile_image TEXT,
+        email_verified INTEGER NOT NULL DEFAULT 1,
+        account_status TEXT NOT NULL DEFAULT 'active',
+        created_at INTEGER NOT NULL
+      )
+    `)
+    database.prepare(`
+      INSERT INTO users (id, display_name, email, password_hash, password_salt, role, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run('existing-user', 'Existing User', email, 'existing-hash', 'existing-salt', 'customer', Date.now())
+    database.close()
+
+    const port = await reservePort()
+    child = spawn(process.execPath, ['server.js', '--host', '127.0.0.1', '--port', String(port)], {
+      cwd: rootDir,
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        DATABASE_PATH: databasePath,
+        ADMIN_EMAIL: email,
+        ADMIN_PASSWORD: 'test-admin-pass-123'
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    child.stdout.on('data', (chunk) => { output += chunk.toString() })
+    child.stderr.on('data', (chunk) => { output += chunk.toString() })
+    const exit = await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => resolve(null), 5000)
+      child.once('error', reject)
+      child.once('exit', (code, signal) => {
+        clearTimeout(timeout)
+        resolve({ code, signal })
+      })
+    })
+    if (!exit) {
+      await stopServer(child)
+      assert.fail('Server did not refuse the conflicting administrator account.')
+    }
+
+    assert.equal(exit.code, 1)
+    assert.match(output, /refusing to promote it/i)
+    const check = new DatabaseSync(databasePath, { readOnly: true })
+    const existing = check.prepare('SELECT role, password_hash FROM users WHERE id = ?').get('existing-user')
+    check.close()
+    assert.equal(existing.role, 'customer')
+    assert.equal(existing.password_hash, 'existing-hash')
   } finally {
     if (child) await stopServer(child)
     await rm(directory, { recursive: true, force: true })
